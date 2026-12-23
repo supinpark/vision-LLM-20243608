@@ -25,8 +25,8 @@ while True:
     if not ret:
         break
 
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, green_lower, green_upper)
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    mask = cv2.inRange(lab, green_lower, green_upper)
 
     kernel = np.ones((5, 5), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
@@ -54,15 +54,13 @@ while True:
         center_circle = (int(x), int(y))
         radius = int(radius)
 
-        # 파란색 원
-        cv2.circle(frame, center_circle, radius, (0,0,255), 3)
-        cv2.circle(frame, center_circle, 5, (0,0,255), -1)
+        cv2.circle(frame, center_circle, radius, (120, 40, 10), 3)
+        cv2.circle(frame, center_circle, 5, (120, 40, 10), -1)
 
     if cv2.waitKey(1) & 0xFF == ord("q"):
         break
 
     cv2.imshow("VideoCapture with GStreamer", frame)
-    cv2.imshow("111", mask)
 
 cap.release()
 cv2.destroyAllWindows()
@@ -71,5 +69,4 @@ cv2.destroyAllWindows()
 # TODO: Color Segmentation으로 Binary Mask 생성
 # TODO: Morphological Operation을 적용하여 객체 영역 추출
 # TODO: 객체의 중심과 반지름을 구해 프레임 위에 overlay
-
 
