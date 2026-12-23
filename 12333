@@ -1,0 +1,61 @@
+import cv2
+import numpy as np
+
+# 초록색 LAB 범위 설정
+green_lower = np.array([30, 60, 90], dtype=np.uint8)
+green_upper = np.array([230, 115, 180], dtype=np.uint8)
+
+# 웹캠 연결 (0번은 기본 카메라)
+cap = cv2.VideoCapture(0)
+
+# 모폴로지 연산에 사용할 커널 생성
+kernel = np.ones((5, 5), np.uint8)
+
+while True:
+  ret, frame = cap.read()
+  if not ret:
+    break
+
+  # 1. 이미지 전처리: 가우시안 블러로 노이즈 제거 후 LAB 색공간으로 변환
+  blurred = cv2.GaussianBlur(frame, (11, 11), 0)
+  lab_frame = cv2.cvtColor(blurred, cv2.COLOR_BGR2LAB)
+
+  # 2. Color Segmentation: 지정한 초록색 범위에 해당하는 Binary Mask 생성
+  mask = cv2.inRange(lab_frame, green_lower, green_upper)
+
+  # 3. Morphological Operation: 침식(Erode) 후 팽창(Dilate)하여 자잘한 노이즈 제거 및 객체 영역 정돈
+  mask = cv2.erode(mask, kernel, iterations=2)
+  mask = cv2.dilate(mask, kernel, iterations=2)
+
+  # 4. 객체의 중심과 반지름 구하기 및 프레임에 Overlay
+  contours, _ = cv2.findContours(
+      mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+  )
+
+  # 검출된 외곽선이 하나라도 있을 경우
+  if len(contours) > 0:
+    # 가장 면적이 큰 외곽선(객체) 선택
+    largest_contour = max(contours, key=cv2.contourArea)
+
+    # 외곽선을 감싸는 최소 크기의 원(중심 좌표, 반지름) 계산
+    (x, y), radius = cv2.minEnclosingCircle(largest_contour)
+
+    # 너무 작은 노이즈는 무시 (반지름 10 이상일 때만 그리기)
+    if radius > 10:
+      center = (int(x), int(y))
+      radius = int(radius)
+
+      # 원본 프레임 위에 초록색 원 테두리와 빨간색 중심점 그리기
+      cv2.circle(frame, center, radius, (0, 255, 0), 2)
+      cv2.circle(frame, center, 5, (0, 0, 255), -1)
+
+  # 결과 화면 출력
+  cv2.imshow("Original Frame", frame)
+  cv2.imshow("Green Mask", mask)
+
+  # 'q' 키를 누르면 루프 종료
+  if cv2.waitKey(1) & 0xFF == ord("q"):
+    break
+
+cap.release()
+cv2.destroyAllWindows()
