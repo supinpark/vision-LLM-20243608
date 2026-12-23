@@ -1,0 +1,63 @@
+
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from skimage import data
+
+# 이미지 불러오기
+image = data.stereo_motorcycle()[0]
+
+# RGB -> HSV
+hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+
+# 빨간색 범위 설정
+lower_red1 = np.array([0, 50, 50])
+upper_red1 = np.array([10, 255, 255])
+
+lower_red2 = np.array([170, 50, 50])
+upper_red2 = np.array([180, 255, 255])
+
+# 원본 이진 마스크
+mask1 = cv2.inRange(hsv, lower_red1, upper_red1)
+mask2 = cv2.inRange(hsv, lower_red2, upper_red2)
+mask = cv2.bitwise_or(mask1, mask2)
+
+# Gaussian Blur 적용
+blur = cv2.GaussianBlur(mask, (5, 5), 0)
+_, blur_mask = cv2.threshold(blur, 127, 255, cv2.THRESH_BINARY)
+
+# Morphological Operation
+kernel = np.ones((5, 5), np.uint8)
+
+# 침식
+erosion = cv2.erode(blur_mask, kernel, iterations=1)
+
+# 팽창
+dilation = cv2.dilate(erosion, kernel, iterations=1)
+
+# 열기
+opening = cv2.morphologyEx(dilation, cv2.MORPH_OPEN, kernel)
+
+# 닫기
+final_mask = cv2.morphologyEx(opening, cv2.MORPH_CLOSE, kernel)
+
+# 결과 출력
+plt.figure(figsize=(15, 5))
+
+plt.subplot(1, 3, 1)
+plt.imshow(mask, cmap='gray')
+plt.title('Original Binary Mask')
+plt.axis('off')
+
+plt.subplot(1, 3, 2)
+plt.imshow(blur_mask, cmap='gray')
+plt.title('Blur Binary Mask')
+plt.axis('off')
+
+plt.subplot(1, 3, 3)
+plt.imshow(final_mask, cmap='gray')
+plt.title('Final Mask')
+plt.axis('off')
+
+plt.tight_layout()
+plt.show()
