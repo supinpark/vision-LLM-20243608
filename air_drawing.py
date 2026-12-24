@@ -3,6 +3,7 @@ air_drawing.py
 Jetson 기반 실시간 허공(Air) 드로잉 시스템
 - 'p': 펜 그리기 모드 활성화 (검은색 잉크) / 지우개에서 펜으로 복귀
 - 'e': 지우개 모드 전환
+- 's': 멈춤(일시정지/이동) 모드 전환
 - 'c': 전체 캔버스 초기화
 - 'q': 프로그램 종료
 """
@@ -41,10 +42,11 @@ class Config:
     # 기존 카메라 방향 보정 (정상 작동 코드 기준: 0)
     FLIP_CODE: int = 0
 
-    # 추론 해상도 및 검지 랜드마크
-    PROC_WIDTH: int = 640
-    PROC_HEIGHT: int = 360
+    # 검지 끝 랜드마크 및 검출 민감도 (손 일부/검지만 나와도 인식되도록 임계값 하향)
     INDEX_FINGER_TIP_ID: int = 8
+    MIN_DETECTION_CONF: float = 0.2
+    MIN_PRESENCE_CONF: float = 0.2
+    MIN_TRACKING_CONF: float = 0.2
 
     # 스무딩 및 이상치 필터
     EMA_ALPHA: float = 0.50
@@ -146,11 +148,11 @@ def render_cursor(frame: np.ndarray, mode: AppMode, pos: Optional[Tuple[int, int
 
 def render_hud(frame: np.ndarray, mode: AppMode, fps: float, hand_detected: bool) -> None:
     overlay = frame.copy()
-    cv2.rectangle(overlay, (15, 15), (490, 115), (20, 20, 20), -1)
+    cv2.rectangle(overlay, (15, 15), (530, 115), (20, 20, 20), -1)
     cv2.addWeighted(overlay, 0.65, frame, 0.35, 0, frame)
 
     if mode == AppMode.IDLE:
-        mode_text = "MODE: IDLE (Hover)"
+        mode_text = "MODE: STOP (Hover)"
         mode_color = (200, 200, 200)
     elif mode == AppMode.DRAW_PEN:
         mode_text = "MODE: PEN (BLACK)"
@@ -159,7 +161,7 @@ def render_hud(frame: np.ndarray, mode: AppMode, fps: float, hand_detected: bool
         mode_text = "MODE: ERASER"
         mode_color = (80, 120, 255)
 
-    track_status = "INDEX FINGER TRACKED" if hand_detected else "NO HAND"
+    track_status = "INDEX FINGER TRACKED" if hand_detected else "NO FINGER"
     track_color = (0, 255, 0) if hand_detected else (0, 100, 255)
 
     cv2.putText(frame, mode_text, (28, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.8, mode_color, 2)
@@ -174,19 +176,22 @@ def render_hud(frame: np.ndarray, mode: AppMode, fps: float, hand_detected: bool
     )
     cv2.putText(
         frame,
-        "[P] Pen   [E] Eraser   [C] Clear   [Q] Quit",
+        "[P] Pen   [E] Eraser   [S] Stop   [C] Clear   [Q] Quit",
         (28, 103),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.5,
+        0.48,
         (230, 230, 230),
         1,
     )
 
 
-# 1. 정상 작동 코드와 동일한 방식으로 HandLandmarker 및 카메라 초기화
+# 1. HandLandmarker(민감도 상향 설정) 및 카메라 초기화
 options = vision.HandLandmarkerOptions(
     base_options=python.BaseOptions(model_asset_path=Config.MODEL_PATH),
     num_hands=1,
+    min_hand_detection_confidence=Config.MIN_DETECTION_CONF,
+    min_hand_presence_confidence=Config.MIN_PRESENCE_CONF,
+    min_tracking_confidence=Config.MIN_TRACKING_CONF,
 )
 detector = vision.HandLandmarker.create_from_options(options)
 cap = cv2.VideoCapture(Config.GSTREAMER_PIPELINE, cv2.CAP_GSTREAMER)
@@ -213,11 +218,8 @@ try:
         if canvas is None or canvas.canvas.shape[:2] != (h, w):
             canvas = DrawingCanvas(w, h)
 
-        # FPS 최적화용 리사이즈 후 정상 작동 코드와 동일한 detector.detect() 호출
-        small_frame = cv2.resize(
-            frame, (Config.PROC_WIDTH, Config.PROC_HEIGHT), interpolation=cv2.INTER_LINEAR
-        )
-        rgb = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
+        # 검지만 화면에 들어와도 정밀하게 잡히도록 원본 해상도 그대로 추론
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         result = detector.detect(
             mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         )
@@ -276,6 +278,10 @@ try:
         elif key == ord("e"):
             if mode != AppMode.ERASER:
                 mode = AppMode.ERASER
+                canvas.break_stroke()
+        elif key == ord("s"):
+            if mode != AppMode.IDLE:
+                mode = AppMode.IDLE
                 canvas.break_stroke()
         elif key == ord("c"):
             canvas.clear_all()
