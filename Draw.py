@@ -11,8 +11,11 @@ MODEL_PATH = "src/models/MediaPipe/hand_landmarker.task"
 PEN_RADIUS = 3
 ERASER_RADIUS = 25
 
+TIP_RADIUS = 8
+TIP_COLOR = (0, 0, 0)
 
-# 예제와 같은 손 검출
+
+# 손 검출
 options = vision.HandLandmarkerOptions(
     base_options=python.BaseOptions(model_asset_path=MODEL_PATH),
     num_hands=1
@@ -20,7 +23,7 @@ options = vision.HandLandmarkerOptions(
 detector = vision.HandLandmarker.create_from_options(options)
 
 
-# 기존 Jetson 카메라 설정
+# 기존 예제의 Jetson 카메라 설정
 pipeline = (
     "nvarguscamerasrc sensor-id=0 ! "
     "video/x-raw(memory:NVMM), width=1280, height=720, framerate=30/1 ! "
@@ -36,112 +39,106 @@ cap = (
     else cv2.VideoCapture(pipeline, cv2.CAP_GSTREAMER)
 )
 
-drawing = None
 mode = None
 previous_point = None
+ink_mask = None
 
 
-try:
-    if not cap.isOpened():
-        raise RuntimeError("Camera open failed")
+while True:
+    _, frame = cap.read()
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+    frame = cv2.flip(frame, 1 if USE_WEBCAM else 0)
+    h, w = frame.shape[:2]
 
-        # 기존 카메라 방향 보정
-        frame = cv2.flip(frame, 1 if USE_WEBCAM else 0)
-        h, w = frame.shape[:2]
+    # 0 = 투명 / 255 = 그림이 있는 부분
+    if ink_mask is None:
+        ink_mask = np.zeros((h, w), dtype=np.uint8)
 
-        # 카메라 영상과 별도로 그림만 보관
-        if drawing is None or drawing.shape != frame.shape:
-            drawing = np.zeros_like(frame)
-            previous_point = None
+    # 점을 항상 표시하기 위해 손 검출은 계속 실행
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    result = detector.detect(
+        mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+    )
 
-        if mode is not None:
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            result = detector.detect(
-                mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+    point = None
+
+    if result.hand_landmarks:
+        tip = result.hand_landmarks[0][8]  # 검지 끝
+
+        x = max(0, min(w - 1, int(tip.x * w)))
+        y = max(0, min(h - 1, int(tip.y * h)))
+        point = (x, y)
+
+    # 그리기 또는 지우기
+    if point is not None and mode is not None:
+        if mode == "DRAW":
+            value = 255
+            radius = PEN_RADIUS
+        else:
+            value = 0
+            radius = ERASER_RADIUS
+
+        if previous_point is not None:
+            cv2.line(
+                ink_mask,
+                previous_point,
+                point,
+                value,
+                radius * 2 + 1
             )
 
-            if result.hand_landmarks:
-                hand = result.hand_landmarks[0]
+        cv2.circle(ink_mask, point, radius, value, -1)
+        previous_point = point
 
-                # 검지 끝 좌표
-                x = int(hand[8].x * w)
-                y = int(hand[8].y * h)
+    else:
+        previous_point = None
 
-                x = max(0, min(w - 1, x))
-                y = max(0, min(h - 1, y))
-                point = (x, y)
+    # 카메라 영상 위에 검정 그림 표시
+    frame[ink_mask > 0] = (0, 0, 0)
 
-                if mode == "DRAW":
-                    color = (0, 0, 255)  # 빨간색 펜
-                    radius = PEN_RADIUS
-                else:
-                    color = (0, 0, 0)    # 그림 레이어에서 삭제
-                    radius = ERASER_RADIUS
+    # 검지 끝 표시: 그림 마스크가 아닌 영상에만 그리기
+    if point is not None:
+        cv2.circle(frame, point, TIP_RADIUS, TIP_COLOR, -1)
 
-                if previous_point is not None:
-                    cv2.line(
-                        drawing,
-                        previous_point,
-                        point,
-                        color,
-                        radius * 2 + 1
-                    )
+    draw_state = "ON" if mode == "DRAW" else "OFF"
+    erase_state = "ON" if mode == "ERASE" else "OFF"
 
-                cv2.circle(drawing, point, radius, color, -1)
-                previous_point = point
+    guide = (
+    f"D: Draw [{draw_state}] | "
+    f"R: Erase [{erase_state}] | "
+    "C: Clear | Q: Quit"
+    )
 
-            else:
-                previous_point = None
+    cv2.putText(
+        frame, guide, (15, 30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6, (0, 0, 0), 3
+    )
+    cv2.putText(
+        frame, guide, (15, 30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6, (255, 255, 255), 1
+    )
 
-        else:
-            previous_point = None
+    cv2.imshow("Finger Drawing", frame)
+    key = cv2.waitKey(1) & 0xFF
 
-        # 카메라 영상 위에 그려진 부분만 합성
-        display = frame.copy()
-        mask = np.any(drawing != 0, axis=2)
-        display[mask] = drawing[mask]
+    if key == ord("q"):
+        break
 
-        # 키 안내만 표시
-        draw_state = "ON" if mode == "DRAW" else "OFF"
-        erase_state = "ON" if mode == "ERASE" else "OFF"
+    elif key == ord("d"):
+        mode = None if mode == "DRAW" else "DRAW"
+        previous_point = None
 
-        guide = (
-            f"D: Draw [{draw_state}]   "
-            f"R: Erase [{erase_state}]   Q: Quit"
-        )
+    elif key == ord("r"):
+        mode = None if mode == "ERASE" else "ERASE"
+        previous_point = None
+    
+    elif key == ord("c"):
+    ink_mask.fill(0)       # 그림 전체를 투명하게 지우기
+    previous_point = None
+    mode = None
 
-        # 글씨 테두리
-        cv2.putText(
-            display, guide, (15, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65, (0, 0, 0), 3
-        )
-        cv2.putText(
-            display, guide, (15, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65, (255, 255, 255), 1
-        )
-
-        cv2.imshow("Finger Drawing", display)
-        key = cv2.waitKey(1) & 0xFF
-
-        if key == ord("q"):
-            break
-
-        elif key == ord("d"):
-            mode = None if mode == "DRAW" else "DRAW"
-            previous_point = None
-
-        elif key == ord("r"):
-            mode = None if mode == "ERASE" else "ERASE"
-            previous_point = None
-
-finally:
-    cap.release()
-    detector.close()
-    cv2.destroyAllWindows()
+cap.release()
+detector.close()
+cv2.destroyAllWindows()
