@@ -1,6 +1,6 @@
 """
 air_drawing.py
-Jetson 기반 실시간 허공(Air) 드로잉 시스템 (검지 손가락 추적)
+Jetson 기반 실시간 허공(Air) 드로잉 시스템
 - 'p': 펜 그리기 모드 활성화 (검은색 잉크) / 지우개에서 펜으로 복귀
 - 'e': 지우개 모드 전환
 - 'c': 전체 캔버스 초기화
@@ -13,6 +13,8 @@ from typing import Optional, Tuple
 
 import cv2
 import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
 import numpy as np
 
 
@@ -23,30 +25,25 @@ class AppMode(Enum):
 
 
 class Config:
-    FRAME_WIDTH: int = 1280
-    FRAME_HEIGHT: int = 720
-    PROC_WIDTH: int = 640
-    PROC_HEIGHT: int = 360
+    # 정상 작동 확인된 로컬 모델 경로
+    MODEL_PATH: str = "src/models/MediaPipe/hand_landmarker.task"
 
-    # object_tracking.py와 100% 동일한 검증된 파이프라인
+    # 정상 작동 확인된 Jetson CSI 카메라 GStreamer 파이프라인
     GSTREAMER_PIPELINE: str = (
         "nvarguscamerasrc sensor-id=0 ! "
         "video/x-raw(memory:NVMM), width=1280, height=720, framerate=30/1 ! "
-        "nvvidconv ! "
-        "video/x-raw, format=BGRx ! "
-        "videoconvert ! "
-        "video/x-raw, format=BGR ! "
+        "nvvidconv ! video/x-raw, format=BGRx ! "
+        "videoconvert ! video/x-raw, format=BGR ! "
         "queue leaky=downstream max-size-buffers=1 ! "
         "appsink drop=true max-buffers=1 sync=false"
     )
 
-    FLIP_CODE: int = -1  # 상하(0) + 좌우 거울 반전
+    # 기존 카메라 방향 보정 (정상 작동 코드 기준: 0)
+    FLIP_CODE: int = 0
 
-    # MediaPipe Hands 설정
-    MP_MAX_NUM_HANDS: int = 1
-    MP_MODEL_COMPLEXITY: int = 0
-    MP_MIN_DETECTION_CONF: float = 0.6
-    MP_MIN_TRACKING_CONF: float = 0.6
+    # 추론 해상도 및 검지 랜드마크
+    PROC_WIDTH: int = 640
+    PROC_HEIGHT: int = 360
     INDEX_FINGER_TIP_ID: int = 8
 
     # 스무딩 및 이상치 필터
@@ -54,65 +51,17 @@ class Config:
     MIN_MOVE_DIST: float = 3.0
     MAX_JUMP_DIST: float = 180.0
 
-    # 펜 및 지우개 설정
+    # 펜(검은색) 및 지우개 설정
     PEN_COLOR: Tuple[int, int, int] = (0, 0, 0)
     PEN_THICKNESS: int = 6
-    ERASER_RADIUS: int = 32
+    ERASER_RADIUS: int = 25
 
     WINDOW_NAME: str = "Jetson Air Drawing System"
 
 
-class IndexFingerTracker:
-    def __init__(self) -> None:
-        self.mp_hands = mp.solutions.hands
-        self.hands = self.mp_hands.Hands(
-            static_image_mode=False,
-            max_num_hands=Config.MP_MAX_NUM_HANDS,
-            model_complexity=Config.MP_MODEL_COMPLEXITY,
-            min_detection_confidence=Config.MP_MIN_DETECTION_CONF,
-            min_tracking_confidence=Config.MP_MIN_TRACKING_CONF,
-        )
-        self.smoothed_pos: Optional[Tuple[float, float]] = None
-
-    def reset_filter(self) -> None:
-        self.smoothed_pos = None
-
-    def detect(self, frame: np.ndarray) -> Optional[Tuple[int, int]]:
-        small_frame = cv2.resize(
-            frame, (Config.PROC_WIDTH, Config.PROC_HEIGHT), interpolation=cv2.INTER_LINEAR
-        )
-        rgb_frame = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
-        rgb_frame.flags.writeable = False
-
-        results = self.hands.process(rgb_frame)
-
-        if not results.multi_hand_landmarks:
-            self.reset_filter()
-            return None
-
-        hand_landmarks = results.multi_hand_landmarks[0]
-        index_tip = hand_landmarks.landmark[Config.INDEX_FINGER_TIP_ID]
-
-        raw_x = float(np.clip(index_tip.x * Config.FRAME_WIDTH, 0, Config.FRAME_WIDTH - 1))
-        raw_y = float(np.clip(index_tip.y * Config.FRAME_HEIGHT, 0, Config.FRAME_HEIGHT - 1))
-
-        if self.smoothed_pos is None:
-            self.smoothed_pos = (raw_x, raw_y)
-        else:
-            prev_x, prev_y = self.smoothed_pos
-            alpha = Config.EMA_ALPHA
-            self.smoothed_pos = (
-                alpha * raw_x + (1.0 - alpha) * prev_x,
-                alpha * raw_y + (1.0 - alpha) * prev_y,
-            )
-
-        return (int(round(self.smoothed_pos[0])), int(round(self.smoothed_pos[1])))
-
-    def release(self) -> None:
-        self.hands.close()
-
-
 class DrawingCanvas:
+    """검은색 잉크 궤적과 투명 마스크를 분리 관리하는 캔버스"""
+
     def __init__(self, width: int, height: int) -> None:
         self.canvas: np.ndarray = np.full((height, width, 3), 255, dtype=np.uint8)
         self.ink_mask: np.ndarray = np.zeros((height, width), dtype=np.uint8)
@@ -234,72 +183,104 @@ def render_hud(frame: np.ndarray, mode: AppMode, fps: float, hand_detected: bool
     )
 
 
-def main() -> None:
-    # 1. MediaPipe 및 캔버스를 카메라 오픈보다 먼저 초기화 (컨텍스트 충돌 방지)
-    tracker = IndexFingerTracker()
-    canvas = DrawingCanvas(Config.FRAME_WIDTH, Config.FRAME_HEIGHT)
+# 1. 정상 작동 코드와 동일한 방식으로 HandLandmarker 및 카메라 초기화
+options = vision.HandLandmarkerOptions(
+    base_options=python.BaseOptions(model_asset_path=Config.MODEL_PATH),
+    num_hands=1,
+)
+detector = vision.HandLandmarker.create_from_options(options)
+cap = cv2.VideoCapture(Config.GSTREAMER_PIPELINE, cv2.CAP_GSTREAMER)
 
-    # 2. object_tracking.py와 동일한 방식으로 카메라 오픈
-    cap = cv2.VideoCapture(Config.GSTREAMER_PIPELINE, cv2.CAP_GSTREAMER)
+canvas: Optional[DrawingCanvas] = None
+mode: AppMode = AppMode.IDLE
+smoothed_pos: Optional[Tuple[float, float]] = None
+prev_time: float = time.monotonic()
+fps: float = 0.0
+
+try:
     if not cap.isOpened():
-        print("[ERROR] GStreamer 카메라 파이프라인을 열 수 없습니다.")
-        tracker.release()
-        return
+        raise RuntimeError("Camera open failed")
 
-    mode = AppMode.IDLE
-    prev_time = time.monotonic()
-    fps = 0.0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
 
-    try:
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
+        # 기존 카메라 방향 보정
+        frame = cv2.flip(frame, Config.FLIP_CODE)
+        h, w = frame.shape[:2]
 
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord("q"):
-                break
-            elif key == ord("p"):
-                if mode != AppMode.DRAW_PEN:
-                    mode = AppMode.DRAW_PEN
-                    canvas.break_stroke()
-            elif key == ord("e"):
-                if mode != AppMode.ERASER:
-                    mode = AppMode.ERASER
-                    canvas.break_stroke()
-            elif key == ord("c"):
-                canvas.clear_all()
+        if canvas is None or canvas.canvas.shape[:2] != (h, w):
+            canvas = DrawingCanvas(w, h)
 
-            frame = cv2.flip(frame, Config.FLIP_CODE)
+        # FPS 최적화용 리사이즈 후 정상 작동 코드와 동일한 detector.detect() 호출
+        small_frame = cv2.resize(
+            frame, (Config.PROC_WIDTH, Config.PROC_HEIGHT), interpolation=cv2.INTER_LINEAR
+        )
+        rgb = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
+        result = detector.detect(
+            mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        )
 
-            # 검지 끝 추적 및 캔버스 업데이트
-            finger_pos = tracker.detect(frame)
+        finger_pos: Optional[Tuple[int, int]] = None
 
-            if mode == AppMode.DRAW_PEN:
-                canvas.draw_stroke(finger_pos)
-            elif mode == AppMode.ERASER:
-                canvas.erase_at(finger_pos)
+        if result.hand_landmarks:
+            hand = result.hand_landmarks[0]
+            tip = hand[Config.INDEX_FINGER_TIP_ID]
+
+            raw_x = float(max(0, min(w - 1, tip.x * w)))
+            raw_y = float(max(0, min(h - 1, tip.y * h)))
+
+            if smoothed_pos is None:
+                smoothed_pos = (raw_x, raw_y)
             else:
+                alpha = Config.EMA_ALPHA
+                smoothed_pos = (
+                    alpha * raw_x + (1.0 - alpha) * smoothed_pos[0],
+                    alpha * raw_y + (1.0 - alpha) * smoothed_pos[1],
+                )
+
+            finger_pos = (int(round(smoothed_pos[0])), int(round(smoothed_pos[1])))
+        else:
+            smoothed_pos = None
+
+        # 상태 머신(IDLE / DRAW_PEN / ERASER)에 따른 캔버스 동작
+        if mode == AppMode.DRAW_PEN:
+            canvas.draw_stroke(finger_pos)
+        elif mode == AppMode.ERASER:
+            canvas.erase_at(finger_pos)
+        else:
+            canvas.break_stroke()
+
+        # 검은색 잉크 궤적 합성 및 UI 렌더링
+        display = canvas.composite(frame)
+        render_cursor(display, mode, finger_pos)
+
+        now = time.monotonic()
+        dt = now - prev_time
+        prev_time = now
+        if dt > 0:
+            inst_fps = 1.0 / dt
+            fps = 0.9 * fps + 0.1 * inst_fps if fps > 0 else inst_fps
+
+        render_hud(display, mode, fps, finger_pos is not None)
+        cv2.imshow(Config.WINDOW_NAME, display)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord("q"):
+            break
+        elif key == ord("p"):
+            if mode != AppMode.DRAW_PEN:
+                mode = AppMode.DRAW_PEN
                 canvas.break_stroke()
+        elif key == ord("e"):
+            if mode != AppMode.ERASER:
+                mode = AppMode.ERASER
+                canvas.break_stroke()
+        elif key == ord("c"):
+            canvas.clear_all()
 
-            output_frame = canvas.composite(frame)
-            render_cursor(output_frame, mode, finger_pos)
-
-            now = time.monotonic()
-            dt = now - prev_time
-            prev_time = now
-            if dt > 0:
-                inst_fps = 1.0 / dt
-                fps = 0.9 * fps + 0.1 * inst_fps if fps > 0 else inst_fps
-
-            render_hud(output_frame, mode, fps, finger_pos is not None)
-            cv2.imshow(Config.WINDOW_NAME, output_frame)
-
-    finally:
-        tracker.release()
-        cap.release()
-        cv2.destroyAllWindows()
-
-
-if __name__ == "__main__":
-    main()
+finally:
+    cap.release()
+    detector.close()
+    cv2.destroyAllWindows()
