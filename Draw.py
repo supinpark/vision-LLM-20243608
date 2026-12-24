@@ -135,9 +135,9 @@ while True:
         previous_point = None
     
     elif key == ord("c"):
-    ink_mask.fill(0)       # 그림 전체를 투명하게 지우기
-    previous_point = None
-    mode = None
+        ink_mask.fill(0)       # 그림 전체를 투명하게 지우기
+        previous_point = None
+        mode = None
 
 cap.release()
 detector.close()

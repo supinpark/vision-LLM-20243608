@@ -115,19 +115,7 @@ while True:
     now = time.monotonic()
 
     if state == "READY":
-        message = "Both players: hold Rock"
-
-        # 둘 다 주먹을 0.7초 유지하면 시작
-        if counts == [0, 0]:
-            if ready_since is None:
-                ready_since = now
-
-            if now - ready_since >= 0.7:
-                state = "COUNTDOWN"
-                started_at = now
-                message = "3"
-        else:
-            ready_since = None
+        message = "Press S to start"
 
     elif state == "COUNTDOWN":
         elapsed = now - started_at
@@ -197,8 +185,11 @@ while True:
 
     if key == ord("q"):
         break
+    elif key == ord("s") and state == "READY":
+        state = "COUNTDOWN"
+        started_at = time.monotonic()
+        final_counts = [None, None]
     elif key == ord("r"):
         state = "READY"
         ready_since = None
         final_counts = [None, None]
-
