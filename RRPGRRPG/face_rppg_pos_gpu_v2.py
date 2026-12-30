@@ -329,12 +329,41 @@ def extract_skin_mask(
     return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
 
 
-def load_face_cascade() -> cv2.CascadeClassifier:
-    path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-    cascade = cv2.CascadeClassifier(path)
-    if cascade.empty():
-        raise RuntimeError(f"Haar Cascade 로드 실패: {path}")
-    return cascade
+
+def load_face_cascade():
+    import os
+    import cv2
+
+    cascade_filename = "haarcascade_frontalface_default.xml"
+
+    candidate_paths = [
+        os.path.join(
+            getattr(getattr(cv2, "data", None), "haarcascades", ""),
+            cascade_filename
+        ),
+        "/usr/share/opencv4/haarcascades/" + cascade_filename,
+        "/usr/share/opencv/haarcascades/" + cascade_filename,
+        "/usr/local/share/opencv4/haarcascades/" + cascade_filename,
+        os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "models",
+            cascade_filename
+        ),
+    ]
+
+    for path in candidate_paths:
+        if path and os.path.isfile(path):
+            cascade = cv2.CascadeClassifier(path)
+
+            if not cascade.empty():
+                print(f"[INFO] Haar Cascade loaded: {path}")
+                return cascade
+
+    raise FileNotFoundError(
+        "Haar Cascade 파일을 찾을 수 없습니다. "
+        "sudo apt install opencv-data 명령으로 설치하세요."
+    )
+
 
 
 def clamp_box(box: Tuple[int, int, int, int], width: int, height: int):
