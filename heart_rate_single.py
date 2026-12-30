@@ -1,22 +1,26 @@
 """얼굴 피부 기반 비접촉 심박 모니터링 - 단일 파일 버전.
 
-설정 파일이나 모델 다운로드 없이 이 파일 하나로 실행합니다.
+설정은 이 파일에 포함되어 있으며, Jetson에 설치된 OpenCV를 사용합니다.
 기본 설정은 아래 Config 클래스에 들어 있습니다.
-기본 카메라는 PC/USB 웹캠(장치 번호 0)입니다.
+기본 카메라는 Jetson CSI이며, 사용자가 확인한 GStreamer 파이프라인을 사용합니다.
 
 Jetson (기존 NumPy/OpenCV 사용):
     python3 -m pip install scipy
-    python3 heart_rate_single.py --camera jetson
+    python3 heart_rate_single.py
+
+같은 파일에서 카메라만 확인:
+    python3 heart_rate_single.py --camera-test
 
 일반 PC / 웹캠:
     python -m pip install numpy scipy opencv-python
-    python heart_rate_single.py
+    python heart_rate_single.py --camera webcam --backend cpu
 
 카메라 없이 합성 신호 계산:
     python heart_rate_single.py --demo
 
 키: R 초기화 / Space 일시 정지·재시작 / S CSV 저장 / Q 또는 Esc 종료
-CuPy와 로컬 음성 안내는 선택 사항입니다.
+기본 연산은 CPU이며, CuPy GPU 사용은 --backend gpu로 선택합니다.
+SciPy나 얼굴 XML이 없더라도 카메라 영상은 표시하며, 심박 측정은 대기합니다.
 Jetson에는 별도 opencv-python 설치 없이 JetPack의 OpenCV를 사용하세요.
 교육용 추정값이며 실제 측정 정확도는 실행 기기에서 확인해야 합니다.
 """
@@ -28,6 +32,7 @@ import logging
 import math
 import shutil
 import subprocess
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field, fields
@@ -36,17 +41,32 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
-from scipy import signal
 
 LOGGER = logging.getLogger("rppg")
 Box = Tuple[int, int, int, int]  # x, y, width, height
+signal = None
+SCIPY_CHECKED = False
+SCIPY_ERROR = None
+
+
+def load_signal_library() -> None:
+    """일반 실행에서는 카메라 창이 열린 뒤에만 SciPy를 초기화합니다."""
+    global signal, SCIPY_CHECKED, SCIPY_ERROR
+    if SCIPY_CHECKED:
+        return
+    SCIPY_CHECKED = True
+    try:
+        from scipy import signal as scipy_signal
+        signal = scipy_signal
+    except Exception as error:
+        SCIPY_ERROR = str(error)
 
 
 @dataclass
 class Config:
-    """파일 안의 기본 설정. 별도 설정 파일 없이 동작하며 PC/USB 웹캠이 기본값."""
+    """파일 안의 기본 설정. 사용자가 확인한 Jetson CSI 카메라가 기본값."""
 
-    camera: str = "webcam"
+    camera: str = "jetson"
     camera_index: int = 0
     width: int = 1280
     height: int = 720
@@ -56,12 +76,14 @@ class Config:
     gstreamer_pipeline: str = (
         "nvarguscamerasrc sensor-id=0 ! "
         "video/x-raw(memory:NVMM), width=1280, height=720, framerate=30/1 ! "
-        "nvvidconv ! video/x-raw, format=BGRx ! videoconvert ! "
-        "video/x-raw, format=BGR ! queue leaky=downstream max-size-buffers=1 ! "
-        "appsink drop=true max-buffers=1 sync=false"
+        "nvvidconv ! "
+        "video/x-raw, format=BGRx ! "
+        "videoconvert ! "
+        "video/x-raw, format=BGR ! "
+        "appsink"
     )
     cascade_path: str = ""
-    backend: str = "auto"
+    backend: str = "cpu"
     window_seconds: float = 10.0
     buffer_size: int = 300
     min_samples: int = 150
@@ -252,6 +274,8 @@ class FaceROIDetector:
             candidates.extend([
                 Path("/usr/share/opencv4/haarcascades/haarcascade_frontalface_default.xml"),
                 Path("/usr/share/opencv/haarcascades/haarcascade_frontalface_default.xml"),
+                Path("/usr/local/share/opencv4/haarcascades/haarcascade_frontalface_default.xml"),
+                Path("/usr/local/share/opencv/haarcascades/haarcascade_frontalface_default.xml"),
             ])
         cascade = next((path for path in candidates if path.is_file()), None)
         if cascade is None:
@@ -388,6 +412,7 @@ class RPPGSignalProcessor:
 
     def __init__(self, cfg: Config, backend: Optional[ArrayBackend] = None) -> None:
         cfg.validate()
+        load_signal_library()
         self.cfg = cfg
         self.backend = backend or ArrayBackend(cfg.backend)
         self.samples = deque(maxlen=cfg.buffer_size)  # type: Any
@@ -427,6 +452,9 @@ class RPPGSignalProcessor:
         return result
 
     def estimate(self, now: Optional[float] = None) -> Estimate:
+        if signal is None:
+            self.current = Estimate(status="SCIPY REQUIRED")
+            return self.current
         if not self.samples:
             return self.current
         now = self.samples[-1][0] if now is None else now
@@ -588,8 +616,7 @@ def save_csv(rows: Sequence[Dict[str, Any]], destination: Path) -> None:
 
 def open_camera(cfg: Config) -> Any:
     if cfg.camera == "jetson":
-        if "GStreamer:                   NO" in cv2.getBuildInformation():
-            raise RuntimeError("현재 OpenCV에 GStreamer 지원이 없습니다. JetPack 시스템 OpenCV를 사용하세요.")
+        # 사용자가 정상 동작을 확인한 연결 방식과 파이프라인을 그대로 사용합니다.
         capture = cv2.VideoCapture(cfg.gstreamer_pipeline, cv2.CAP_GSTREAMER)
     else:
         capture = cv2.VideoCapture(cfg.camera_index)
@@ -623,6 +650,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--camera", choices=("jetson", "webcam"))
     parser.add_argument("--index", type=int, help="일반 웹캠 장치 번호")
     parser.add_argument("--backend", choices=("auto", "cpu", "gpu"))
+    parser.add_argument("--camera-test", action="store_true", help="얼굴 모델·GPU 초기화 없이 카메라 영상만 확인")
     parser.add_argument("--demo", action="store_true", help="카메라 없이 72 BPM 합성 신호 검증")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -638,19 +666,57 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.backend is not None:
         cfg.backend = args.backend
     cfg.validate()
-    backend = ArrayBackend(cfg.backend)
-    detector = FaceROIDetector(cfg)
-    processor = RPPGSignalProcessor(cfg, backend)
-    visualizer = HeartRateVisualizer(cfg)
-    voice = VoiceAnnouncer(cfg)
+    LOGGER.info("Python: %s", sys.executable)
+    LOGGER.info("OpenCV: %s", cv2.__file__)
+    LOGGER.info("카메라 연결: %s", cfg.camera)
     capture = open_camera(cfg)
-    rows = deque(maxlen=30000)  # 30fps에서 약 16분. 영상과 음성은 저장하지 않습니다.
-    paused = False
-    fps = 0.0
-    started = time.monotonic()
-    previous = started
-    LOGGER.info("%s / %s", cfg.camera, backend.name)
+    voice = None
     try:
+        # 모델이나 GPU 초기화보다 먼저 카메라의 첫 프레임을 확인하고 표시합니다.
+        ok, first_frame = capture.read()
+        if not ok:
+            raise RuntimeError("카메라는 열렸지만 첫 영상을 받지 못했습니다. 기존 카메라 테스트를 Q로 종료하고, 같은 Python 환경에서 실행하세요.")
+        if cfg.flip_code is not None:
+            first_frame = cv2.flip(first_frame, cfg.flip_code)
+        cv2.imshow(cfg.window_name, first_frame)
+        if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+            return
+        if args.camera_test:
+            LOGGER.info("카메라 테스트 모드입니다. Q로 종료합니다.")
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    raise RuntimeError("카메라 영상 수신이 중단되었습니다.")
+                if cfg.flip_code is not None:
+                    frame = cv2.flip(frame, cfg.flip_code)
+                cv2.imshow(cfg.window_name, frame)
+                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                    break
+                if cv2.getWindowProperty(cfg.window_name, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+            return
+
+        backend = ArrayBackend(cfg.backend)
+        detector_error = None
+        try:
+            detector = FaceROIDetector(cfg)
+        except RuntimeError as error:
+            detector = None
+            detector_error = "FACE XML MISSING"
+            LOGGER.error("얼굴 모델 초기화 실패: %s", error)
+            LOGGER.error("카메라 영상은 계속 표시합니다. 얼굴 XML의 경로를 Config.cascade_path에 지정해야 심박 측정을 시작할 수 있습니다.")
+        processor = RPPGSignalProcessor(cfg, backend)
+        visualizer = HeartRateVisualizer(cfg)
+        voice = VoiceAnnouncer(cfg)
+        if signal is None:
+            LOGGER.error("SciPy를 불러오지 못했습니다: %s", SCIPY_ERROR)
+            LOGGER.error("카메라 영상은 표시하지만 심박 측정은 대기합니다. 같은 환경에서 python3 -m pip install scipy를 실행하세요.")
+        rows = deque(maxlen=30000)  # 30fps에서 약 16분. 영상과 음성은 저장하지 않습니다.
+        paused = False
+        fps = 0.0
+        started = time.monotonic()
+        previous = started
+        LOGGER.info("%s / %s", cfg.camera, backend.name)
         while True:
             ok, frame = capture.read()
             if not ok:
@@ -663,7 +729,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             if interval > 0:
                 instant_fps = 1 / interval
                 fps = instant_fps if fps == 0 else 0.9 * fps + 0.1 * instant_fps
-            face = detector.update(frame, now)
+            if detector is None:
+                face = FaceResult(None, np.zeros(frame.shape[:2], dtype=np.uint8), [], False, detector_error)
+            else:
+                face = detector.update(frame, now)
             if paused or not face.ready:
                 processor.reset()
                 result = Estimate(status="PAUSED" if paused else face.status)
@@ -679,7 +748,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             if key in (ord("q"), 27):
                 break
             if key == ord("r"):
-                detector.reset()
+                if detector is not None:
+                    detector.reset()
                 processor.reset()
             elif key == ord(" "):
                 paused = not paused
@@ -693,7 +763,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 break
     finally:
         capture.release()
-        voice.close()
+        if voice is not None:
+            voice.close()
         cv2.destroyAllWindows()
 
 
