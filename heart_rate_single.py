@@ -2,9 +2,12 @@
 화면은 자동으로 상하 반전됩니다. 종료: Q 또는 Esc.
 POS/RGB 신호 분석, 피부 경계선 표시. 필요: 기존 JetPack OpenCV, NumPy.
 최초 측정은 얼굴을 고정한 뒤 약 8~10초가 필요합니다. 교육용 추정기입니다.
+진단: 20초 정도 실행한 뒤 Q로 종료하면 같은 폴더에 rppg_samples.csv를 저장합니다.
+영상이 아니라 시간·피부 RGB 평균값·상태만 기록합니다.
 """
 from collections import deque
 from pathlib import Path
+import csv
 import time
 
 import cv2
@@ -236,6 +239,8 @@ def draw_text(frame, text, y, color=(255, 255, 255), scale=0.65):
 
 def main():
     cap = cv2.VideoCapture(PIPELINE, cv2.CAP_GSTREAMER)
+    records = deque(maxlen=1200)
+    started = time.monotonic()
     try:
         if not cap.isOpened():
             raise RuntimeError("CSI 카메라를 열 수 없습니다. 기존 카메라 테스트를 먼저 종료하세요.")
@@ -255,11 +260,13 @@ def main():
             last_frame = now
             box, state = tracker.find(frame, now)
             mask = None
+            rgb = (None, None, None)
             if box is not None and state == "READY":
                 crop, mask, enough = skin_mask(frame, box, kernel)
                 if enough:
                     b, g, r, _ = cv2.mean(crop, mask=mask)
-                    meter.add((r, g, b), now)
+                    rgb = (r, g, b)
+                    meter.add(rgb, now)
                     bpm, status = meter.estimate(now)
                 else:
                     if meter.samples and now - meter.samples[-1][0] > 0.30:
@@ -269,6 +276,7 @@ def main():
                 if state == "KEEP STILL" or (meter.samples and now - meter.samples[-1][0] > 0.30):
                     meter.reset()
                 bpm, status = None, state
+            records.append((round(now - started, 6), *rgb, round(fps, 2), status))
             display = frame.copy()  # 화면에 그리는 내용이 원본 측정 픽셀에 섞이지 않게 합니다.
             if box is not None:
                 x, y, w, h = box
@@ -285,6 +293,13 @@ def main():
     finally:
         cap.release()
         cv2.destroyAllWindows()
+        if records:
+            destination = Path(__file__).resolve().with_name("rppg_samples.csv")
+            with destination.open("w", newline="", encoding="utf-8") as file:
+                writer = csv.writer(file)
+                writer.writerow(("time_s", "r", "g", "b", "fps", "state"))
+                writer.writerows(records)
+            print("신호 진단 파일 저장:", destination)
 
 
 if __name__ == "__main__":
