@@ -19,6 +19,8 @@ Jetson (기존 NumPy/OpenCV 사용):
     python heart_rate_single.py --demo
 
 키: R 초기화 / Space 일시 정지·재시작 / S CSV 저장 / Q 또는 Esc 종료
+Jetson GUI 호환성을 위해 창 상태값으로 자동 종료하지 않습니다. 종료는 Q/Esc를 사용하세요.
+실행 기록과 오류는 같은 폴더의 heart_rate_error.log에 남깁니다.
 기본 연산은 CPU이며, CuPy GPU 사용은 --backend gpu로 선택합니다.
 SciPy나 얼굴 XML이 없더라도 카메라 영상은 표시하며, 심박 측정은 대기합니다.
 Jetson에는 별도 opencv-python 설치 없이 JetPack의 OpenCV를 사용하세요.
@@ -47,6 +49,40 @@ Box = Tuple[int, int, int, int]  # x, y, width, height
 signal = None
 SCIPY_CHECKED = False
 SCIPY_ERROR = None
+
+
+def setup_logging(log_path: Optional[Path] = None) -> None:
+    """터미널이 닫혀도 실행 기록과 예외를 확인할 수 있게 저장합니다."""
+    if LOGGER.disabled:
+        return
+    for handler in list(LOGGER.handlers):
+        if getattr(handler, "rppg_handler", False):
+            LOGGER.removeHandler(handler)
+            handler.close()
+    formatter = logging.Formatter("%(asctime)s %(levelname)s: %(message)s")
+    handlers = [logging.StreamHandler()]
+    if log_path is None:
+        folder = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
+        log_path = folder / "heart_rate_error.log"
+    try:
+        handlers.append(logging.FileHandler(str(log_path), encoding="utf-8"))
+    except OSError as error:
+        print("로그 파일을 만들 수 없어 터미널에만 기록합니다: " + str(error), file=sys.stderr)
+    for handler in handlers:
+        handler.setFormatter(formatter)
+        handler.rppg_handler = True
+        LOGGER.addHandler(handler)
+    LOGGER.setLevel(logging.INFO)
+    LOGGER.propagate = False
+    LOGGER.info("START: Jetson CSI / window-lifecycle fix")
+
+
+def camera_status(frame: np.ndarray, message: str) -> np.ndarray:
+    """심박 처리 오류가 나도 원본 영상을 계속 보여 줍니다."""
+    display = frame.copy()
+    cv2.putText(display, message, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2, cv2.LINE_AA)
+    cv2.putText(display, "See heart_rate_error.log | R retry | Q quit", (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+    return display
 
 
 def load_signal_library() -> None:
@@ -653,7 +689,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--camera-test", action="store_true", help="얼굴 모델·GPU 초기화 없이 카메라 영상만 확인")
     parser.add_argument("--demo", action="store_true", help="카메라 없이 72 BPM 합성 신호 검증")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    setup_logging()
     if args.demo:
         result = synthetic_demo(backend_mode=args.backend or "cpu")
         print("SYNTHETIC: expected 72 BPM, estimated %s BPM, status %s" % ("--" if result.bpm is None else "%.2f" % result.bpm, result.status))
@@ -692,8 +728,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 cv2.imshow(cfg.window_name, frame)
                 if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
                     break
-                if cv2.getWindowProperty(cfg.window_name, cv2.WND_PROP_VISIBLE) < 1:
-                    break
+                # 일부 Jetson/GTK 환경은 열린 창에도 상태값 -1을 반환합니다.
+                # 사용자가 확인한 테스트처럼 키 입력으로만 루프를 종료합니다.
             return
 
         backend = ArrayBackend(cfg.backend)
@@ -713,6 +749,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             LOGGER.error("카메라 영상은 표시하지만 심박 측정은 대기합니다. 같은 환경에서 python3 -m pip install scipy를 실행하세요.")
         rows = deque(maxlen=30000)  # 30fps에서 약 16분. 영상과 음성은 저장하지 않습니다.
         paused = False
+        processing_failed = False
         fps = 0.0
         started = time.monotonic()
         previous = started
@@ -729,28 +766,44 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             if interval > 0:
                 instant_fps = 1 / interval
                 fps = instant_fps if fps == 0 else 0.9 * fps + 0.1 * instant_fps
-            if detector is None:
-                face = FaceResult(None, np.zeros(frame.shape[:2], dtype=np.uint8), [], False, detector_error)
+            if processing_failed:
+                display = camera_status(frame, "VIDEO ACTIVE / PROCESSING ERROR")
             else:
-                face = detector.update(frame, now)
-            if paused or not face.ready:
-                processor.reset()
-                result = Estimate(status="PAUSED" if paused else face.status)
-            else:
-                green = backend.green_mean(frame, face.mask)
-                processor.add_sample(green, now)
-                result = processor.estimate(now)
-                rows.append({"elapsed_s": round(now - started, 4), "green_mean": round(green, 6), "bpm": result.bpm, "raw_bpm": result.raw_bpm, "quality": result.quality, "sample_rate_hz": result.sample_rate, "status": result.status})
-                voice.update(result, now)
-            display = visualizer.draw(frame, face, result, fps, backend.name, paused)
+                try:
+                    if detector is None:
+                        face = FaceResult(None, np.zeros(frame.shape[:2], dtype=np.uint8), [], False, detector_error)
+                    else:
+                        face = detector.update(frame, now)
+                    if paused or not face.ready:
+                        processor.reset()
+                        result = Estimate(status="PAUSED" if paused else face.status)
+                    else:
+                        green = backend.green_mean(frame, face.mask)
+                        processor.add_sample(green, now)
+                        result = processor.estimate(now)
+                        rows.append({"elapsed_s": round(now - started, 4), "green_mean": round(green, 6), "bpm": result.bpm, "raw_bpm": result.raw_bpm, "quality": result.quality, "sample_rate_hz": result.sample_rate, "status": result.status})
+                        voice.update(result, now)
+                    display = visualizer.draw(frame, face, result, fps, backend.name, paused)
+                except Exception:
+                    # 예외를 숨기지 않고 전체 traceback을 남기며 카메라 루프는 유지합니다.
+                    LOGGER.exception("심박 처리 오류. 원본 카메라 영상을 유지합니다. R로 재시도할 수 있습니다.")
+                    processor.reset()
+                    processing_failed = True
+                    display = camera_status(frame, "VIDEO ACTIVE / PROCESSING ERROR")
             cv2.imshow(cfg.window_name, display)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
+                LOGGER.info("사용자 키 입력으로 종료합니다.")
                 break
             if key == ord("r"):
-                if detector is not None:
-                    detector.reset()
-                processor.reset()
+                try:
+                    if detector is not None:
+                        detector.reset()
+                    processor.reset()
+                    processing_failed = False
+                except Exception:
+                    LOGGER.exception("초기화에 실패했습니다. 카메라 영상은 유지합니다.")
+                    processing_failed = True
             elif key == ord(" "):
                 paused = not paused
                 processor.reset()
@@ -759,14 +812,20 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 destination = Path.cwd() / "records" / filename
                 save_csv(list(rows), destination)
                 LOGGER.info("CSV 저장: %s (%d행)", destination, len(rows))
-            if cv2.getWindowProperty(cfg.window_name, cv2.WND_PROP_VISIBLE) < 1:
-                break
+            # 창 상태값으로 종료하지 않습니다. 종료 키는 Q/Esc입니다.
     finally:
         capture.release()
         if voice is not None:
             voice.close()
         cv2.destroyAllWindows()
+        LOGGER.info("카메라와 창을 정리했습니다.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        LOGGER.info("사용자 중단으로 종료합니다.")
+    except Exception:
+        LOGGER.exception("프로그램 실행 실패. 같은 폴더의 heart_rate_error.log를 확인하세요.")
+        raise SystemExit(1)
