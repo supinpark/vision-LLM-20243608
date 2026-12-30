@@ -2,14 +2,15 @@
 
 설정 파일이나 모델 다운로드 없이 이 파일 하나로 실행합니다.
 기본 설정은 아래 Config 클래스에 들어 있습니다.
+기본 카메라는 PC/USB 웹캠(장치 번호 0)입니다.
 
 Jetson (기존 NumPy/OpenCV 사용):
     python3 -m pip install scipy
-    python3 heart_rate_single.py
+    python3 heart_rate_single.py --camera jetson
 
 일반 PC / 웹캠:
     python -m pip install numpy scipy opencv-python
-    python heart_rate_single.py --camera webcam --backend cpu
+    python heart_rate_single.py
 
 카메라 없이 합성 신호 계산:
     python heart_rate_single.py --demo
@@ -43,9 +44,9 @@ Box = Tuple[int, int, int, int]  # x, y, width, height
 
 @dataclass
 class Config:
-    """파일 안의 기본 설정. 별도 설정 파일 없이 동작하며 Jetson CSI가 기본값."""
+    """파일 안의 기본 설정. 별도 설정 파일 없이 동작하며 PC/USB 웹캠이 기본값."""
 
-    camera: str = "jetson"
+    camera: str = "webcam"
     camera_index: int = 0
     width: int = 1280
     height: int = 720
