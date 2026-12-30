@@ -42,55 +42,110 @@ def load_face_model():
 
 
 class FaceTracker:
-    """CLAHE로 얼굴을 검출하고 칼만 필터로 박스를 안정화합니다."""
+    """얼굴 재검출 사이에는 실제 영상의 특징점을 추적합니다."""
 
     def __init__(self):
         self.model = load_face_model()
         self.clahe = cv2.createCLAHE(2.0, (8, 8))
-        self.kf = cv2.KalmanFilter(8, 4)
-        self.kf.measurementMatrix = np.eye(4, 8, dtype=np.float32)
-        self.kf.processNoiseCov = np.eye(8, dtype=np.float32) * 0.01
-        self.kf.measurementNoiseCov = np.eye(4, dtype=np.float32) * 1.5
-        self.box = None
-        self.last_time = None
+        self.box = self.previous_gray = self.points = None
+        self.frames = 0
+        self.last_seen = -np.inf
         self.stable_after = 0.0
+
+    @staticmethod
+    def overlap(first, second):
+        left, top = np.maximum(first[:2], second[:2])
+        right, bottom = np.minimum(first[:2] + first[2:], second[:2] + second[2:])
+        intersection = max(0, right - left) * max(0, bottom - top)
+        return intersection / max(first[2] * first[3] + second[2] * second[3] - intersection, 1)
+
+    def track_points(self, gray):
+        if self.box is None or self.points is None or len(self.points) < 8 or self.previous_gray is None:
+            return None, False
+        if self.previous_gray.shape != gray.shape:
+            return None, False
+        params = dict(winSize=(21, 21), maxLevel=2,
+                      criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.02))
+        moved, status, _ = cv2.calcOpticalFlowPyrLK(self.previous_gray, gray, self.points, None, **params)
+        if moved is None or status is None:
+            return None, False
+        good = (status.ravel() == 1) & np.all(np.isfinite(moved.reshape(-1, 2)), axis=1)
+        before, after = self.points[good], moved[good]
+        if len(after) < 8:
+            return None, False
+        backward, status, _ = cv2.calcOpticalFlowPyrLK(gray, self.previous_gray, after, None, **params)
+        if backward is None or status is None:
+            return None, False
+        good = (status.ravel() == 1) & (np.linalg.norm((backward - before).reshape(-1, 2), axis=1) < 1.5)
+        if np.count_nonzero(good) < max(8, len(self.points) // 2):
+            return None, False
+        delta = np.median((after[good] - before[good]).reshape(-1, 2), axis=0)
+        self.points = after[good].astype(np.float32)
+        box = self.box.copy()
+        box[:2] += delta
+        large_motion = np.linalg.norm(delta) / max(np.sqrt(box[2] * box[3]), 1) > 0.20
+        return box, large_motion
+
+    def refresh_points(self, gray):
+        x, y, w, h = self.box
+        height, width = gray.shape
+        mask = np.zeros_like(gray)
+        left, right = max(0, int(x + 0.1 * w)), min(width, int(x + 0.9 * w))
+        top, bottom = max(0, int(y + 0.1 * h)), min(height, int(y + 0.9 * h))
+        mask[top:bottom, left:right] = 255
+        self.points = cv2.goodFeaturesToTrack(gray, maxCorners=60, qualityLevel=0.01,
+                                             minDistance=5, mask=mask, blockSize=5)
 
     def find(self, frame, now):
         height, width = frame.shape[:2]
         scale = min(1.0, 640 / width)
         small = cv2.resize(frame, (round(width * scale), round(height * scale)))
-        light, a, b = cv2.split(cv2.cvtColor(small, cv2.COLOR_BGR2LAB))
-        balanced = cv2.cvtColor(cv2.merge((self.clahe.apply(light), a, b)), cv2.COLOR_LAB2BGR)
-        faces = self.model.detectMultiScale(cv2.cvtColor(balanced, cv2.COLOR_BGR2GRAY), 1.1, 5, minSize=(60, 60))
-        if len(faces) == 0:
-            if self.last_time is None or now - self.last_time > 0.30:
-                self.box = None
-            return None, "FACE NOT FOUND"
-        raw = np.array(max(faces, key=lambda box: box[2] * box[3]), dtype=np.float32) / scale
-        moved = False
-        if self.box is not None:
-            old = self.box
-            distance = np.linalg.norm(raw[:2] + raw[2:] / 2 - old[:2] - old[2:] / 2)
-            moved = distance / np.sqrt(old[2] * old[3]) > 0.16 or np.max(np.abs(raw[2:] / old[2:] - 1)) > 0.25
-        if self.box is None or moved:
-            self.kf.statePost = np.zeros((8, 1), dtype=np.float32)
-            self.kf.statePost[:4, 0] = raw
-            self.kf.errorCovPost = np.eye(8, dtype=np.float32)
-            self.stable_after = now + 0.7
-            tracked = raw
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        self.frames += 1
+        tracked, large_motion = self.track_points(gray)
+        reference = tracked if tracked is not None else self.box
+        detected = None
+        if tracked is None or self.frames % 4 == 0:
+            faces = self.model.detectMultiScale(self.clahe.apply(gray), 1.1, 3, minSize=(35, 35))
+            if len(faces) == 0:
+                faces = self.model.detectMultiScale(cv2.equalizeHist(gray), 1.1, 3, minSize=(35, 35))
+            if len(faces):
+                faces = [np.asarray(box, dtype=np.float32) for box in faces]
+                candidate = max(faces, key=lambda b: b[2] * b[3]) if reference is None else max(faces, key=lambda b: self.overlap(reference, b))
+                if reference is None or self.overlap(reference, candidate) >= 0.20:
+                    detected = candidate
+                elif now - self.last_seen > 0.8:
+                    detected = max(faces, key=lambda b: b[2] * b[3])
+        new_face = detected is not None and (reference is None or self.overlap(reference, detected) < 0.20)
+        if detected is not None:
+            if tracked is None and reference is not None:
+                jump = np.linalg.norm(detected[:2] + detected[2:] / 2 - reference[:2] - reference[2:] / 2)
+                large_motion = jump / max(np.sqrt(reference[2] * reference[3]), 1) > 0.30
+            self.last_seen = now
+            box = detected if new_face or tracked is None else 0.85 * tracked + 0.15 * detected
         else:
-            transition = np.eye(8, dtype=np.float32)
-            transition[:4, 4:] = np.eye(4, dtype=np.float32) * min(now - self.last_time, 1.0)
-            self.kf.transitionMatrix = transition
-            self.kf.predict()
-            tracked = self.kf.correct(raw.reshape(4, 1))[:4, 0]
-        self.box, self.last_time = raw, now
-        x, y, w, h = np.rint(tracked).astype(int)
+            box = tracked
+        # 특징점이 배경으로 넘어가 계속 얼굴로 처리되지 않도록 재검출 시각도 확인합니다.
+        if box is None or now - self.last_seen > 0.8:
+            if now - self.last_seen > 0.8:
+                self.box = None
+            self.points = None
+            self.previous_gray = gray
+            return None, "FACE NOT FOUND"
+        if new_face or large_motion:
+            self.stable_after = now + 0.35
+        self.box = box
+        if new_face or tracked is None or self.points is None or len(self.points) < 20 or self.frames % 12 == 0:
+            self.refresh_points(gray)
+        self.previous_gray = gray
+        x, y, w, h = np.rint(box / scale).astype(int)
         x1, y1, x2, y2 = max(0, x), max(0, y), min(width, x + w), min(height, y + h)
         if x2 <= x1 or y2 <= y1:
-            self.box = None
+            self.box = self.points = None
             return None, "FACE NOT FOUND"
         return (x1, y1, x2 - x1, y2 - y1), "KEEP STILL" if now < self.stable_after else "READY"
+
+
 
 
 def skin_mask(frame, box, kernel):
