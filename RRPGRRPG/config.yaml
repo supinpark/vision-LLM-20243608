@@ -1,0 +1,48 @@
+
+# face_rppg_pos_gpu_v2.py 설정 파일
+
+camera:
+  # Jetson CSI 카메라 GStreamer 파이프라인
+  pipeline: "nvarguscamerasrc sensor-id=0 ! video/x-raw(memory:NVMM), width=1280, height=720, format=NV12, framerate=30/1 ! nvvidconv ! video/x-raw, width=640, height=360, format=BGRx ! videoconvert ! video/x-raw, format=BGR ! appsink drop=true max-buffers=1"
+  backend: "gstreamer"
+  width: 640
+  height: 360
+  fps: 30
+
+rppg:
+  # 신호 버퍼 및 심박수 범위
+  buffer_size: 256
+  min_samples: 120
+  min_bpm: 48
+  max_bpm: 180
+  ema_alpha: 0.25
+  n_fft: 2048
+
+  # 얼굴 추적 설정
+  tracker_max_prediction_frames: 8
+
+  # 피부 영역 및 신호 품질 설정
+  min_skin_pixels: 150
+  min_skin_ratio: 0.08
+  max_timestamp_gap: 0.5
+  min_sample_rate: 10.0
+  min_quality: 1.5
+
+  # 급격한 BPM 변화 제한
+  max_bpm_jump: 25.0
+
+skin:
+  # YCrCb 피부색 검출 범위
+  ycrcb_lower: [0, 133, 77]
+  ycrcb_upper: [255, 173, 127]
+  kernel_size: 5
+
+preprocess:
+  # LAB-CLAHE 조명 보정
+  clahe_clip_limit: 2.0
+  clahe_tile_grid_size: [8, 8]
+
+ui:
+  show_fps: true
+  show_quality: true
+  window_name: "Real-Time rPPG Heart Rate Monitor"
