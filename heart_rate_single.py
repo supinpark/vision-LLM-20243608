@@ -1,6 +1,7 @@
-"""Jetson CSI 심박 측정. 실행: python3 heart_rate_single.py
+"""Jetson CSI 심박 측정 최종본. 실행: python3 heart_rate_single.py
 화면은 자동으로 상하 반전됩니다. 종료: Q 또는 Esc.
-필요 라이브러리: 기존 JetPack OpenCV, NumPy, SciPy.
+POS/RGB 신호 분석, 피부 경계선 표시. 필요: 기존 JetPack OpenCV, NumPy.
+최초 측정은 얼굴을 고정한 뒤 약 8~10초가 필요합니다. 교육용 추정기입니다.
 """
 from collections import deque
 from pathlib import Path
@@ -8,7 +9,6 @@ import time
 
 import cv2
 import numpy as np
-from scipy import signal
 
 
 PIPELINE = (
@@ -60,7 +60,8 @@ class FaceTracker:
         balanced = cv2.cvtColor(cv2.merge((self.clahe.apply(light), a, b)), cv2.COLOR_LAB2BGR)
         faces = self.model.detectMultiScale(cv2.cvtColor(balanced, cv2.COLOR_BGR2GRAY), 1.1, 5, minSize=(60, 60))
         if len(faces) == 0:
-            self.box = None
+            if self.last_time is None or now - self.last_time > 0.30:
+                self.box = None
             return None, "FACE NOT FOUND"
         raw = np.array(max(faces, key=lambda box: box[2] * box[3]), dtype=np.float32) / scale
         moved = False
@@ -106,46 +107,126 @@ def skin_mask(frame, box, kernel):
     return crop, mask, enough
 
 
-def estimate_bpm(samples):
-    """실제 시간 보간 → detrend → Butterworth → FFT → 품질 검사."""
-    if len(samples) < 2:
-        return None, "MEASURING 0%"
-    timestamps, green = np.array(samples, dtype=np.float64).T
-    duration = timestamps[-1] - timestamps[0]
-    progress = min(1.0, len(green) / 150, duration / 5)
-    if progress < 1:
-        return None, "MEASURING %d%%" % (progress * 100)
-    fs = (len(green) - 1) / duration
-    if fs <= 7.35:
-        return None, "LOW FPS"
-    uniform = np.interp(np.linspace(timestamps[0], timestamps[-1], len(green)), timestamps, green)
-    mean = float(np.mean(uniform))
-    if mean <= 1e-6:
-        return None, "LOW SIGNAL"
-    detrended = signal.detrend(uniform / mean - 1)
-    if np.std(detrended) < 0.00001:
-        return None, "LOW SIGNAL"
-    sos = signal.butter(3, [0.7, 3.5], btype="bandpass", fs=fs, output="sos")
-    filtered = signal.sosfiltfilt(sos, detrended)
-    window = np.hamming(len(green))
-    power = np.abs(np.fft.rfft(filtered * window, n=2048)) ** 2
-    raw_power = np.abs(np.fft.rfft(detrended * window, n=2048)) ** 2
+def pos_signal(rgb, fs):
+    """친구 코드의 POS 투영과 가중 overlap-add 정규화를 적용합니다."""
+    length = max(8, round(1.6 * fs))
+    windows = np.lib.stride_tricks.sliding_window_view(rgb, length, axis=0)
+    windows = np.moveaxis(windows, -1, 1)
+    normalized = windows / np.maximum(windows.mean(axis=1, keepdims=True), 1e-6)
+    r, g, b = normalized[:, :, 0], normalized[:, :, 1], normalized[:, :, 2]
+    first, second = g - b, g + b - 2 * r
+    std1, std2 = first.std(axis=1), second.std(axis=1)
+    alpha = np.divide(std1, std2, out=np.zeros_like(std1), where=std2 > 1e-8)
+    pulses = first + alpha[:, None] * second
+    pulses -= pulses.mean(axis=1, keepdims=True)
+    weight = np.hanning(length)
+    total, weights = np.zeros(len(rgb)), np.zeros(len(rgb))
+    for index, pulse in enumerate(pulses):
+        total[index:index + length] += pulse * weight
+        weights[index:index + length] += weight
+    return np.divide(total, weights, out=np.zeros_like(total), where=weights > 1e-8)
+
+
+def spectral_bpm(values, fs):
+    """심박 대역의 피크 선명도와 반복성을 검사합니다. 조건 불충족 시 숫자를 만들지 않습니다."""
+    values = np.asarray(values, dtype=np.float64)
+    x = np.linspace(-1, 1, len(values))
+    values = values - values.mean() - x * np.dot(x, values) / np.dot(x, x)
+    std = values.std()
+    if not np.isfinite(std) or std < 1e-6:
+        return None
+    spectrum = np.fft.rfft(values / std * np.hamming(len(values)), n=2048)
+    power = np.abs(spectrum) ** 2
     frequencies = np.fft.rfftfreq(2048, 1 / fs)
-    band = np.flatnonzero((frequencies >= 0.7) & (frequencies <= 3.5))
-    peak = int(band[np.argmax(power[band])])
-    offset = 0.0
-    if 0 < peak < len(power) - 1:
-        left, center, right = np.log(np.maximum(power[peak - 1:peak + 2], 1e-30))
-        denominator = left - 2 * center + right
-        if abs(denominator) > 1e-12:
-            offset = float(np.clip(0.5 * (left - right) / denominator, -0.5, 0.5))
+    band = (frequencies >= 0.7) & (frequencies <= 3.5)
+    indices = np.flatnonzero(band)
+    peak = int(indices[np.argmax(power[band])])
+    left, center, right = np.log(np.maximum(power[peak - 1:peak + 2], 1e-30))
+    denominator = left - 2 * center + right
+    offset = 0.0 if abs(denominator) < 1e-12 else np.clip(0.5 * (left - right) / denominator, -0.5, 0.5)
     peak_hz = (peak + offset) * fs / 2048
-    near_peak = np.abs(frequencies - peak_hz) <= max(0.10, 1 / duration)
-    quality = np.sum(raw_power[near_peak]) / max(np.sum(raw_power[frequencies > 0]), 1e-30)
-    if quality < 0.40:
-        return None, "LOW SIGNAL"
-    bpm = peak_hz * 60
-    return (float(bpm), "MEASURING") if 45 <= bpm <= 200 else (None, "OUTLIER")
+    duration = (len(values) - 1) / fs
+    near = (np.abs(frequencies - peak_hz) <= max(0.10, 1 / duration)) & band
+    background = band & (np.abs(frequencies - peak_hz) > 2 / duration)
+    fraction = power[near].sum() / max(power[band].sum(), 1e-30)
+    noise = np.median(power[background]) if np.any(background) else power[band].mean()
+    snr = 10 * np.log10(max(power[peak], 1e-30) / max(noise, 1e-30))
+    if fraction < 0.45 or snr < 12 or not 45 <= peak_hz * 60 <= 200:
+        return None
+    # 주파수 대역 밖 성분을 제거한 신호에서 한 박동·두 박동 뒤의 반복성도 확인합니다.
+    wave = np.fft.irfft(spectrum * band, n=2048)[:len(values)]
+    for beat, minimum in ((1, 0.35), (2, 0.20)):
+        lag = max(1, round(beat * fs / peak_hz))
+        first, second = wave[:-lag], wave[lag:]
+        correlation = np.dot(first, second) / max(np.linalg.norm(first) * np.linalg.norm(second), 1e-30)
+        if correlation < minimum:
+            return None
+    return float(peak_hz * 60)
+
+
+class PulseMeter:
+    """실제 시간 보간, POS 추출, 연속 피크 확인과 EMA를 담당합니다."""
+
+    def __init__(self):
+        self.samples = deque(maxlen=300)
+        self.reset()
+
+    def reset(self):
+        self.samples.clear()
+        self.bpm = self.candidate = None
+        self.confirmations = 0
+        self.last_analysis = self.last_good = -np.inf
+        self.status = "MEASURING 0%"
+
+    def add(self, rgb, now):
+        if not np.all(np.isfinite(rgb)) or np.any(np.asarray(rgb) <= 0):
+            return
+        if self.samples and now <= self.samples[-1][0]:
+            return
+        if self.samples and now - self.samples[-1][0] > 0.30:
+            self.reset()
+        self.samples.append((now, *rgb))
+        while self.samples and now - self.samples[0][0] > 10:
+            self.samples.popleft()
+
+    def estimate(self, now):
+        if not self.samples or now - self.samples[-1][0] > 0.30:
+            self.reset()
+            return None, "MEASURING 0%"
+        data = np.asarray(self.samples, dtype=np.float64)
+        duration = data[-1, 0] - data[0, 0]
+        progress = min(1.0, len(data) / 80, duration / 8)
+        if progress < 1:
+            return None, "MEASURING %d%%" % (progress * 100)
+        if now - self.last_analysis >= 0.5:
+            self.last_analysis = now
+            fs = min(30.0, (len(data) - 1) / duration)
+            if fs < 8:
+                return None, "LOW FPS"
+            count = round(duration * fs) + 1
+            times = np.linspace(data[0, 0], data[-1, 0], count)
+            fs = (count - 1) / duration
+            rgb = np.column_stack([np.interp(times, data[:, 0], data[:, channel]) for channel in (1, 2, 3)])
+            margin = max(1, round(0.15 * fs))
+            candidates = (pos_signal(rgb, fs), rgb[:, 1] / np.maximum(rgb.sum(axis=1), 1e-6))
+            raw_bpm = None
+            for values in candidates:
+                raw_bpm = spectral_bpm(values[margin:-margin], fs)
+                if raw_bpm is not None:
+                    break
+            if raw_bpm is None:
+                self.confirmations = 0
+                self.status = "LOW SIGNAL"
+            else:
+                self.confirmations = self.confirmations + 1 if self.candidate is not None and abs(raw_bpm - self.candidate) < 8 else 1
+                self.candidate = raw_bpm
+                self.status = "MEASURING"
+                if self.confirmations >= 2:
+                    self.bpm = raw_bpm if self.bpm is None else 0.25 * raw_bpm + 0.75 * self.bpm
+                    self.last_good = now
+        if now - self.last_good > 1.5:
+            self.bpm = None
+        return self.bpm, self.status
 
 
 def draw_text(frame, text, y, color=(255, 255, 255), scale=0.65):
@@ -160,9 +241,9 @@ def main():
             raise RuntimeError("CSI 카메라를 열 수 없습니다. 기존 카메라 테스트를 먼저 종료하세요.")
         tracker = FaceTracker()
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        samples = deque(maxlen=300)
+        meter = PulseMeter()
         bpm, status, fps = None, "MEASURING 0%", 0.0
-        last_frame, last_analysis = time.monotonic(), -1.0
+        last_frame = time.monotonic()
         while True:
             ret, frame = cap.read()
             if not ret:
@@ -173,29 +254,28 @@ def main():
             fps = 1 / interval if fps == 0 else 0.9 * fps + 0.1 / interval
             last_frame = now
             box, state = tracker.find(frame, now)
+            mask = None
             if box is not None and state == "READY":
                 crop, mask, enough = skin_mask(frame, box, kernel)
                 if enough:
-                    if samples and now - samples[-1][0] > 0.30:
-                        samples.clear()
-                        bpm = None
-                    samples.append((now, float(np.mean(crop[:, :, 1][mask > 0]))))
-                    while samples and now - samples[0][0] > 10:
-                        samples.popleft()
-                    if now - last_analysis >= 0.5:
-                        raw_bpm, status = estimate_bpm(samples)
-                        bpm = None if raw_bpm is None else raw_bpm if bpm is None else 0.25 * raw_bpm + 0.75 * bpm
-                        last_analysis = now
+                    b, g, r, _ = cv2.mean(crop, mask=mask)
+                    meter.add((r, g, b), now)
+                    bpm, status = meter.estimate(now)
                 else:
-                    samples.clear()
+                    if meter.samples and now - meter.samples[-1][0] > 0.30:
+                        meter.reset()
                     bpm, status = None, "LOW SKIN SIGNAL"
             else:
-                samples.clear()
+                if state == "KEEP STILL" or (meter.samples and now - meter.samples[-1][0] > 0.30):
+                    meter.reset()
                 bpm, status = None, state
             display = frame.copy()  # 화면에 그리는 내용이 원본 측정 픽셀에 섞이지 않게 합니다.
             if box is not None:
                 x, y, w, h = box
                 cv2.rectangle(display, (x, y), (x + w, y + h), (50, 255, 50), 2)
+                if mask is not None:
+                    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    cv2.drawContours(display[y:y + h, x:x + w], contours, -1, (255, 220, 0), 1)
             draw_text(display, "BPM: " + ("--" if bpm is None else str(round(bpm))), 40, (0, 0, 255), 1.0)
             draw_text(display, status, 75, (60, 240, 255))
             draw_text(display, "FPS: %.1f | Q / ESC: Quit" % fps, 105, scale=0.55)
