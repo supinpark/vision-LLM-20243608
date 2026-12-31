@@ -276,7 +276,7 @@ def color_signals(rgb, fs):
         for index, (first, second, sign) in enumerate((
                 (g - b, g + b - 2 * r, 1.0),
                 (3 * r - 2 * g, 1.5 * r + g - 1.5 * b, -1.0))):
-            alpha = first.std() / max(second.std(), 1e-10)
+            alpha = min(10.0, first.std() / max(second.std(), 1e-10))
             pulse = first + sign * alpha * second
             totals[index, start:start + length] += (pulse - pulse.mean()) * weight
         weights[start:start + length] += weight
@@ -291,6 +291,34 @@ def periodicity(values, lag):
     return float(np.dot(first, second) / max(np.linalg.norm(first) * np.linalg.norm(second), 1e-15))
 
 
+def pulse_band(values, fs):
+    """Reflect-pad and taper the band edges to suppress drift and fast noise."""
+    values = np.asarray(values, dtype=float)
+    pad = min(len(values) - 1, round(2.0 * fs))
+    padded = np.pad(values, (pad, pad), mode="reflect")
+    freq = np.fft.rfftfreq(len(padded), 1 / fs)
+    low = np.sin(np.pi / 2 * np.clip((freq - 0.50) / 0.20, 0, 1)) ** 2
+    high = np.sin(np.pi / 2 * np.clip((3.75 - freq) / 0.30, 0, 1)) ** 2
+    filtered = np.fft.irfft(np.fft.rfft(padded) * low * high, len(padded))
+    return filtered[pad:pad + len(values)]
+
+
+def clean_rgb(rgb, fs):
+    """Repair isolated color spikes, then filter each normalized RGB channel."""
+    baseline = np.maximum(rgb.mean(axis=0), 1e-6)
+    normalized = rgb / baseline - 1.0
+    if len(normalized) >= 5:
+        middle = (normalized[:-2] + normalized[2:]) / 2
+        residual = normalized[1:-1] - middle
+        center = np.median(residual, axis=0)
+        limit = np.maximum(0.006, 8 * 1.4826 * np.median(np.abs(residual - center), axis=0))
+        isolated = ((np.abs(residual - center) > limit)
+                    & (np.abs(normalized[2:] - normalized[:-2]) < 0.015))
+        normalized[1:-1] = np.where(isolated, middle, normalized[1:-1])
+    filtered = np.column_stack([pulse_band(detrend(normalized[:, channel]), fs) for channel in range(3)])
+    return baseline * (1.0 + np.clip(filtered, -0.5, 0.5))
+
+
 def spectral_estimate(values, fs):
     values = detrend(values)
     std = float(values.std())
@@ -300,53 +328,78 @@ def spectral_estimate(values, fs):
     freq = np.fft.rfftfreq(nfft, 1 / fs)
     power = np.abs(np.fft.rfft(values / std * np.hanning(len(values)), nfft)) ** 2
     band = (freq >= BPM_RANGE[0] / 60) & (freq <= BPM_RANGE[1] / 60)
-    indices = np.flatnonzero(band)
-    if len(indices) < 3:
+    search = (freq >= (BPM_RANGE[0] - 4) / 60) & (freq <= (BPM_RANGE[1] + 4) / 60)
+    peaks = np.flatnonzero(search)
+    peaks = peaks[(peaks > 0) & (peaks < len(power) - 1)]
+    peaks = peaks[(power[peaks] >= power[peaks - 1]) & (power[peaks] >= power[peaks + 1])]
+    if len(peaks) == 0:
         return None
-    peak = int(indices[np.argmax(power[band])])
-    if peak == indices[0] or peak == indices[-1]:
-        return None
-    left, center, right = np.log(np.maximum(power[peak - 1:peak + 2], 1e-30))
-    divisor = left - 2 * center + right
-    offset = 0.0 if abs(divisor) < 1e-12 else np.clip(0.5 * (left - right) / divisor, -0.5, 0.5)
-    hz = (peak + offset) * fs / nfft
+    peaks = sorted(peaks, key=lambda index: power[index], reverse=True)[:4]
     duration = (len(values) - 1) / fs
     radius = max(0.10, 1.2 / duration)
+    smooth = pulse_band(values, fs)
+    options = []
+    for peak in peaks:
+        if power[peak] < 0.12 * power[peaks[0]]:
+            continue
+        left, center, right = np.log(np.maximum(power[peak - 1:peak + 2], 1e-30))
+        divisor = left - 2 * center + right
+        offset = 0.0 if abs(divisor) < 1e-12 else np.clip(0.5 * (left - right) / divisor, -0.5, 0.5)
+        hz = (peak + offset) * fs / nfft
+        if not BPM_RANGE[0] - 0.5 <= 60 * hz <= BPM_RANGE[1] + 0.5:
+            continue
+        expected = fs / hz
+        lags = np.arange(max(1, int(expected * 0.85)), int(expected * 1.15) + 2)
+        correlations = np.array([periodicity(smooth, lag) for lag in lags])
+        best = int(lags[np.argmax(correlations)])
+        correlation = float(correlations.max())
+        a, b, c = (periodicity(smooth, best + shift) for shift in (-1, 0, 1))
+        curvature = a - 2 * b + c
+        shift = 0.0 if curvature >= -1e-10 else float(np.clip(0.5 * (a - c) / curvature, -0.5, 0.5))
+        acf_bpm = 60 * fs / (best + shift)
+        options.append(dict(hz=hz, peak=int(peak), periodicity=correlation, acf_bpm=acf_bpm))
+    if not options:
+        return None
+    selected = options[0]
+    for candidate in options[1:]:
+        # Recover a supported fundamental rather than reporting its second harmonic.
+        if (abs(2 * candidate["hz"] - selected["hz"]) < max(0.10, 1 / duration)
+                and candidate["periodicity"] > max(0.50, selected["periodicity"] + 0.12)):
+            selected = candidate
+            break
+    hz, peak = selected["hz"], selected["peak"]
+    correlation, acf_bpm = selected["periodicity"], selected["acf_bpm"]
     near = band & (np.abs(freq - hz) <= radius)
-    concentration = float(power[near].sum() / max(power[band].sum(), 1e-30))
-    noise = band & (np.abs(freq - hz) > 2.0 / duration)
+    harmonic = band & (np.abs(freq - 2 * hz) <= radius)
+    concentration = float(power[near | harmonic].sum() / max(power[band].sum(), 1e-30))
+    noise = band & (np.abs(freq - hz) > 2 / duration) & (np.abs(freq - 2 * hz) > 2 / duration)
     noise_power = np.median(power[noise]) if np.any(noise) else power[band].mean()
     prominence = float(10 * np.log10(max(power[peak], 1e-30) / max(noise_power, 1e-30)))
-    # 넓은 대역에서 자기상관을 검사합니다. 선택한 피크만 통과시키면 잡음도 주기적으로 보입니다.
-    raw_freq = np.fft.rfftfreq(len(values), 1 / fs)
-    smooth = np.fft.irfft(np.fft.rfft(values) * ((raw_freq >= 0.6) & (raw_freq <= 3.7)), len(values))
-    expected = fs / hz
-    lags = np.arange(max(1, int(expected * 0.85)), int(expected * 1.15) + 2)
-    correlations = np.array([periodicity(smooth, lag) for lag in lags])
-    best = int(lags[np.argmax(correlations)])
-    correlation = float(correlations.max())
-    a, b, c = (periodicity(smooth, best + shift) for shift in (-1, 0, 1))
-    curvature = a - 2 * b + c
-    shift = 0.0 if curvature >= -1e-10 else float(np.clip(0.5 * (a - c) / curvature, -0.5, 0.5))
-    acf_bpm = 60 * fs / (best + shift)
-    bpm = 60 * hz
-    # 후보 생성과 신호 등급을 분리합니다. 모든 방법이 동시에 엄격한 기준을
-    # 통과해야만 숫자를 보여주던 조건은 실제 카메라 신호를 과도하게 탈락시켰습니다.
+    bpm = float(np.clip(60 * hz, *BPM_RANGE))
     if (concentration < 0.25 or prominence < 6.0 or correlation < 0.25
             or abs(acf_bpm - bpm) > max(12.0, 0.10 * bpm)):
         return None
-    # 약한 기본 주파수와 강한 2차 고조파가 동시에 있으면 두 배 BPM을 확정하지 않습니다.
-    half = band & (np.abs(freq - hz / 2) <= radius)
-    if (hz / 2 >= BPM_RANGE[0] / 60 and np.any(half)
-            and power[half].max() > 0.25 * power[peak]
-            and periodicity(smooth, round(2 * expected)) > correlation + 0.10):
-        return None
-    return dict(bpm=float(bpm), concentration=concentration, periodicity=correlation,
+    return dict(bpm=bpm, concentration=concentration, periodicity=correlation,
                 prominence=prominence,
                 score=float(0.6 * concentration + 0.4 * max(0, correlation)), wave=smooth)
 
 
-def analyse_window(times, colors, positions):
+def spatial_phase_coherence(signals, fs, hz):
+    """A weak pooled peak needs matching phases across three physical regions."""
+    if len(signals) < 3:
+        return 0.0
+    length = min(len(signal) for signal in signals)
+    agreement = []
+    for left, right in ((0, length // 2), (length // 2, length)):
+        basis = np.hanning(right - left) * np.exp(-2j * np.pi * hz * np.arange(left, right) / fs)
+        projections = np.array([np.dot(detrend(signal[left:right]), basis) for signal in signals])
+        if np.min(np.abs(projections)) < 1e-9:
+            return 0.0
+        agreement.append(abs(np.mean(projections / np.abs(projections))))
+    return float(min(agreement))
+
+
+def analyse_window(times, colors, positions, previous_bpm=None):
     duration = times[-1] - times[0]
     fs = min(30.0, (len(times) - 1) / duration)
     if fs < 8.0:
@@ -355,7 +408,7 @@ def analyse_window(times, colors, positions):
     grid = np.linspace(times[0], times[-1], count)
     fs = (count - 1) / duration
     margin = max(1, round(0.3 * fs))
-    candidates, regions = [], []
+    candidates, regions, region_signals = [], [], {}
     for region in range(3):
         valid = np.isfinite(colors[:, region]).all(axis=1)
         good_times = times[valid]
@@ -365,7 +418,7 @@ def analyse_window(times, colors, positions):
             continue
         rgb = np.column_stack([np.interp(grid, good_times, colors[valid, region, channel])
                                for channel in range(3)])
-        regions.append((region, rgb))
+        regions.append((region, clean_rgb(rgb, fs)))
     sources = list(regions)
     if len(regions) >= 2:
         # 영역 평균은 약한 신호의 대안이며, 별개의 피부 영역 표로 중복 집계하지 않습니다.
@@ -375,13 +428,16 @@ def analyse_window(times, colors, positions):
         pos, chrom = color_signals(rgb, fs)
         green = rgb[:, 1] / np.maximum(rgb.sum(axis=1), 1e-6)
         for method, values in (("POS", pos), ("CHROM", chrom), ("GREEN", green)):
+            if region >= 0:
+                region_signals[(region, method)] = values[margin:-margin]
             result = spectral_estimate(values[margin:-margin], fs)
             if result is not None:
                 result.update(region=region, method=method)
                 candidates.append(result)
     if not candidates:
         return None, "SIGNAL TOO WEAK", None
-    groups = [[item for item in candidates if abs(item["bpm"] - center["bpm"]) <= 9]
+    tolerance = float(np.clip(60 / duration, 5, 9))
+    groups = [[item for item in candidates if abs(item["bpm"] - center["bpm"]) <= tolerance]
               for center in candidates]
 
     def support(items):
@@ -393,8 +449,12 @@ def analyse_window(times, colors, positions):
                 unique[region] = item
         actual = [item for region, item in unique.items() if region >= 0]
         ranked = actual if actual else list(unique.values())
-        return (sum(item["score"] for item in ranked)
-                + 0.10 * (len({item["method"] for item in items}) >= 2))
+        weight = (sum(item["score"] for item in ranked)
+                  + 0.10 * (len({item["method"] for item in items}) >= 2))
+        if previous_bpm is not None:
+            center = np.median([item["bpm"] for item in ranked])
+            weight *= 1 + 0.10 * np.exp(-0.5 * ((center - previous_bpm) / 10) ** 2)
+        return weight
 
     group = max(groups, key=support)
     unique = {}
@@ -410,7 +470,17 @@ def analyse_window(times, colors, positions):
     spatial_support = len(actual) >= 2 and score >= 0.40
     method_support = methods >= 2 and score >= 0.58 and best["periodicity"] >= 0.50
     single_strong = best["concentration"] >= 0.60 and best["periodicity"] >= 0.60
-    if not (spatial_support or method_support or single_strong):
+    pooled = [item for item in group if item["region"] == -1]
+    coherent_pool = False
+    for item in pooled:
+        signals = [region_signals[(region, item["method"])] for region, _ in regions]
+        if (item["score"] >= 0.40
+                and spatial_phase_coherence(signals, fs, item["bpm"] / 60) >= 0.90):
+            coherent_pool = True
+            if not actual:
+                chosen = [item]
+            break
+    if not (spatial_support or method_support or single_strong or coherent_pool):
         return None, "SIGNAL TOO WEAK", None
     bpm = float(np.average([item["bpm"] for item in chosen], weights=[item["score"] for item in chosen]))
     # 얼굴 이동의 주기와 심박 후보가 강하게 겹치면 동작 잡음을 의심합니다.
@@ -470,11 +540,14 @@ class PulseMeter:
         if reset or (self.samples and now - self.samples[-1][0] > MAX_GAP):
             self.reset()
         self.status = status
+        age = now - self.last_update
+        if self.bpm is not None and age <= 2.5:
+            self.status = "%s | LAST %.1fs" % (status, max(0.0, age))
+            self.quality = "LAST"
+            return self.bpm
+        self.bpm = self.waveform = None
         self.quality = "--"
-        self.waveform = None
-        self.candidates.clear()
-        self.last_update = -np.inf
-        self.bpm = None
+        return None
 
     def estimate(self, now):
         if not self.samples or now - self.samples[-1][0] > MAX_GAP:
@@ -490,7 +563,8 @@ class PulseMeter:
             self.last_analysis = now
             colors = np.stack([sample[1] for sample in self.samples])
             positions = np.stack([sample[2] for sample in self.samples])
-            result, quality, wave = analyse_window(times, colors, positions)
+            prior = self.bpm if now - self.last_update <= 2.5 else None
+            result, quality, wave = analyse_window(times, colors, positions, prior)
             if result is None:
                 self.candidates.clear()
                 self.status, self.quality = quality, "WEAK"
@@ -508,7 +582,8 @@ class PulseMeter:
                     if self.bpm is None or abs(candidate - self.bpm) > 12:
                         self.bpm = candidate
                     else:
-                        self.bpm = 0.65 * self.bpm + 0.35 * candidate
+                        gain = 0.18 if abs(candidate - self.bpm) < 2 else (0.40 if result[1] > 0.70 else 0.25)
+                        self.bpm = (1 - gain) * self.bpm + gain * candidate
                     self.last_update = now
                     self.waveform = wave
                     self.status = "MEASURING - WEAK SIGNAL" if quality == "WEAK" else "MEASURING"
@@ -547,14 +622,6 @@ def draw_panel(display, meter, bpm, status, fps):
     if meter.progress > 0:
         cv2.rectangle(display, (18, 151), (18 + int((end - 18) * meter.progress), 156), color, -1)
     draw_text(display, "Q / ESC: Quit    R: Restart", (18, height - 17), scale=0.50)
-    if meter.waveform is not None and bpm is not None and height >= 350:
-        wave = np.asarray(meter.waveform[-180:], float)
-        wave = wave / max(float(np.percentile(np.abs(wave), 95)), 1e-8)
-        left, right = 18, min(width - 18, 490)
-        bottom = height - 52
-        points = np.column_stack((np.linspace(left, right, len(wave)), bottom - 22 * np.clip(wave, -1.5, 1.5)))
-        cv2.polylines(display, [np.rint(points).astype(np.int32)], False, color, 1, cv2.LINE_AA)
-        draw_text(display, "Pulse signal (relative)", (18, bottom - 40), scale=0.40)
 
 
 def main():
@@ -587,11 +654,11 @@ def main():
                     if meter.add(rgb, now, position):
                         bpm = meter.estimate(now)
                     else:
-                        meter.pause(now, "CHECK SKIN SIGNAL")
+                        bpm = meter.pause(now, "CHECK SKIN SIGNAL")
                 else:
-                    meter.pause(now, state)
+                    bpm = meter.pause(now, state)
             else:
-                meter.pause(now, state, reset=state == "KEEP STILL")
+                bpm = meter.pause(now, state, reset=state == "KEEP STILL")
             # 표시용 도형과 글씨는 원본 신호에 섞이지 않습니다.
             display = frame.copy()
             if box is not None:
