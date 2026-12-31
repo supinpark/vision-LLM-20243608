@@ -2,7 +2,8 @@
 
 기존 JetPack의 OpenCV와 NumPy만 사용합니다. 추가 모델/패키지 다운로드 없음.
 화면 상하 반전 유지. Q/Esc: 종료, R: 재측정.
-정면의 얼굴을 밝고 일정한 조명에서 약 12초간 고정하세요.
+정면의 얼굴을 밝고 일정한 조명에서 약 6~8초간 고정하세요.
+먼저 잠정 추정값을 표시하고 최근 12초의 신호로 계속 보정합니다.
 숫자는 카메라 영상에서 얻은 추정값이며, SIGNAL은 정확도 확률이 아닙니다.
 실제 BPM 오차는 같은 시각의 접촉식 기준 장치와 비교해야 알 수 있습니다.
 
@@ -26,7 +27,7 @@ PIPELINE = (
 )
 FLIP_CODE = 0
 WINDOW_SECONDS = 12.0
-MIN_SECONDS = 10.0
+MIN_SECONDS = 6.0
 MAX_GAP = 0.45
 BPM_RANGE = (45.0, 200.0)
 REGIONS = (
@@ -245,7 +246,7 @@ def skin_samples(frame, box, kernel):
         state = "ADD FRONT LIGHT"
     elif level > 220 or np.mean(ycc[:, :, 0][allowed > 0] >= 245) > 0.12:
         state = "AVOID STRONG LIGHT"
-    elif np.isfinite(rgb).all(axis=1).sum() < 2:
+    elif np.isfinite(rgb).all(axis=1).sum() < 1:
         state = "SHOW FOREHEAD / CHEEKS"
     else:
         state = "READY"
@@ -293,7 +294,7 @@ def periodicity(values, lag):
 def spectral_estimate(values, fs):
     values = detrend(values)
     std = float(values.std())
-    if not np.isfinite(std) or std < 1e-5 or len(values) < 48:
+    if not np.isfinite(std) or std < 1e-7 or len(values) < 40:
         return None
     nfft = max(2048, 1 << int(np.ceil(np.log2(len(values) * 4))))
     freq = np.fft.rfftfreq(nfft, 1 / fs)
@@ -329,8 +330,10 @@ def spectral_estimate(values, fs):
     shift = 0.0 if curvature >= -1e-10 else float(np.clip(0.5 * (a - c) / curvature, -0.5, 0.5))
     acf_bpm = 60 * fs / (best + shift)
     bpm = 60 * hz
-    if (concentration < 0.45 or prominence < 9.0 or correlation < 0.45
-            or abs(acf_bpm - bpm) > max(7.0, 0.06 * bpm)):
+    # 후보 생성과 신호 등급을 분리합니다. 모든 방법이 동시에 엄격한 기준을
+    # 통과해야만 숫자를 보여주던 조건은 실제 카메라 신호를 과도하게 탈락시켰습니다.
+    if (concentration < 0.25 or prominence < 6.0 or correlation < 0.25
+            or abs(acf_bpm - bpm) > max(12.0, 0.10 * bpm)):
         return None
     # 약한 기본 주파수와 강한 2차 고조파가 동시에 있으면 두 배 BPM을 확정하지 않습니다.
     half = band & (np.abs(freq - hz / 2) <= radius)
@@ -339,6 +342,7 @@ def spectral_estimate(values, fs):
             and periodicity(smooth, round(2 * expected)) > correlation + 0.10):
         return None
     return dict(bpm=float(bpm), concentration=concentration, periodicity=correlation,
+                prominence=prominence,
                 score=float(0.6 * concentration + 0.4 * max(0, correlation)), wave=smooth)
 
 
@@ -351,33 +355,64 @@ def analyse_window(times, colors, positions):
     grid = np.linspace(times[0], times[-1], count)
     fs = (count - 1) / duration
     margin = max(1, round(0.3 * fs))
-    results, waveform = [], None
+    candidates, regions = [], []
     for region in range(3):
         valid = np.isfinite(colors[:, region]).all(axis=1)
         good_times = times[valid]
-        if (valid.mean() < 0.90 or len(good_times) < 64
-                or good_times[0] - times[0] > 0.15 or times[-1] - good_times[-1] > 0.15
+        if (valid.mean() < 0.75 or len(good_times) < 44
+                or good_times[0] - times[0] > 0.30 or times[-1] - good_times[-1] > 0.30
                 or np.max(np.diff(good_times)) > MAX_GAP):
             continue
         rgb = np.column_stack([np.interp(grid, good_times, colors[valid, region, channel])
                                for channel in range(3)])
+        regions.append((region, rgb))
+    sources = list(regions)
+    if len(regions) >= 2:
+        # 영역 평균은 약한 신호의 대안이며, 별개의 피부 영역 표로 중복 집계하지 않습니다.
+        pooled = np.mean([rgb / np.maximum(rgb.mean(axis=0), 1e-6) for _, rgb in regions], axis=0)
+        sources.append((-1, pooled))
+    for region, rgb in sources:
         pos, chrom = color_signals(rgb, fs)
-        one = spectral_estimate(pos[margin:-margin], fs)
-        two = spectral_estimate(chrom[margin:-margin], fs)
-        if one is None or two is None or abs(one["bpm"] - two["bpm"]) > 7:
-            continue
-        bpm = (one["bpm"] + two["bpm"]) / 2
-        score = min(one["score"], two["score"])
-        results.append((bpm, score, one["wave"]))
-    if len(results) < 2:
-        return None, "SIGNAL UNSTABLE", None
-    # 세 영역 중 최소 두 영역의 주파수 합의가 필요합니다.
-    groups = [[item for item in results if abs(item[0] - candidate[0]) <= 7]
-              for candidate in results]
-    group = max(groups, key=lambda items: (len(items), sum(item[1] for item in items)))
-    if len(group) < 2 or np.ptp([item[0] for item in group]) > 8:
-        return None, "REGIONS DISAGREE", None
-    bpm = float(np.average([item[0] for item in group], weights=[item[1] for item in group]))
+        green = rgb[:, 1] / np.maximum(rgb.sum(axis=1), 1e-6)
+        for method, values in (("POS", pos), ("CHROM", chrom), ("GREEN", green)):
+            result = spectral_estimate(values[margin:-margin], fs)
+            if result is not None:
+                result.update(region=region, method=method)
+                candidates.append(result)
+    if not candidates:
+        return None, "SIGNAL TOO WEAK", None
+    groups = [[item for item in candidates if abs(item["bpm"] - center["bpm"]) <= 9]
+              for center in candidates]
+
+    def support(items):
+        # 각 영역의 최선 후보만 표로 셉니다. 세 알고리즘을 독립 측정으로 취급하지 않습니다.
+        unique = {}
+        for item in items:
+            region = item["region"]
+            if region not in unique or item["score"] > unique[region]["score"]:
+                unique[region] = item
+        actual = [item for region, item in unique.items() if region >= 0]
+        ranked = actual if actual else list(unique.values())
+        return (sum(item["score"] for item in ranked)
+                + 0.10 * (len({item["method"] for item in items}) >= 2))
+
+    group = max(groups, key=support)
+    unique = {}
+    for item in group:
+        region = item["region"]
+        if region not in unique or item["score"] > unique[region]["score"]:
+            unique[region] = item
+    actual = [item for region, item in unique.items() if region >= 0]
+    chosen = actual if actual else list(unique.values())
+    methods = len({item["method"] for item in group})
+    score = float(np.mean([item["score"] for item in chosen]))
+    best = max(group, key=lambda item: item["score"])
+    spatial_support = len(actual) >= 2 and score >= 0.40
+    method_support = methods >= 2 and score >= 0.58 and best["periodicity"] >= 0.50
+    single_strong = best["concentration"] >= 0.60 and best["periodicity"] >= 0.60
+    if not (spatial_support or method_support or single_strong):
+        return None, "SIGNAL TOO WEAK", None
+    bpm = float(np.average([item["bpm"] for item in chosen], weights=[item["score"] for item in chosen]))
     # 얼굴 이동의 주기와 심박 후보가 강하게 겹치면 동작 잡음을 의심합니다.
     for channel in range(3):
         motion = detrend(np.interp(grid, times, positions[:, channel]))[margin:-margin]
@@ -389,10 +424,10 @@ def analyse_window(times, colors, positions):
         match = band & (np.abs(f - bpm / 60) < max(0.12, 1 / duration))
         if p[match].sum() / max(p[band].sum(), 1e-30) > 0.55:
             return None, "KEEP STILL", None
-    best = max(group, key=lambda item: item[1])
-    waveform = best[2]
-    score = float(np.mean([item[1] for item in group]))
-    return (bpm, score), "GOOD" if score >= 0.78 else "FAIR", waveform
+    quality = "GOOD" if spatial_support and methods >= 2 and score >= 0.78 else "FAIR"
+    if score < 0.58 or not spatial_support:
+        quality = "WEAK"
+    return (bpm, score), quality, best["wave"]
 
 
 class PulseMeter:
@@ -403,12 +438,12 @@ class PulseMeter:
         self.samples = deque()
         self.candidates = deque(maxlen=3)
         self.bpm = self.waveform = None
-        self.last_analysis = self.last_good = -np.inf
+        self.last_analysis = self.last_update = -np.inf
         self.status, self.quality, self.progress = "COLLECTING SIGNAL", "--", 0.0
 
     def add(self, rgb, now, position):
         rgb = np.asarray(rgb, float)
-        if rgb.shape != (3, 3) or np.isfinite(rgb).all(axis=1).sum() < 2:
+        if rgb.shape != (3, 3) or np.isfinite(rgb).all(axis=1).sum() < 1:
             return False
         valid = np.isfinite(rgb).all(axis=1)
         if np.any(rgb[valid] <= 0) or not np.isfinite(position).all() or not np.isfinite(now):
@@ -438,7 +473,7 @@ class PulseMeter:
         self.quality = "--"
         self.waveform = None
         self.candidates.clear()
-        self.last_good = -np.inf
+        self.last_update = -np.inf
         self.bpm = None
 
     def estimate(self, now):
@@ -447,7 +482,7 @@ class PulseMeter:
             return None
         times = np.array([sample[0] for sample in self.samples])
         duration = times[-1] - times[0]
-        self.progress = min(1.0, duration / MIN_SECONDS, len(times) / 80)
+        self.progress = min(1.0, duration / MIN_SECONDS, len(times) / 48)
         if self.progress < 1.0:
             self.status = "COLLECTING SIGNAL  %d%%" % round(100 * self.progress)
             return None
@@ -456,7 +491,6 @@ class PulseMeter:
             colors = np.stack([sample[1] for sample in self.samples])
             positions = np.stack([sample[2] for sample in self.samples])
             result, quality, wave = analyse_window(times, colors, positions)
-            self.waveform = wave
             if result is None:
                 self.candidates.clear()
                 self.status, self.quality = quality, "WEAK"
@@ -465,17 +499,28 @@ class PulseMeter:
                 if self.candidates and abs(raw - np.median(self.candidates)) > 8:
                     self.candidates.clear()
                 self.candidates.append(raw)
-                self.status, self.quality = "CHECKING CONSISTENCY", quality
-                if len(self.candidates) == 3 and np.ptp(self.candidates) <= 6:
+                self.status, self.quality = "ESTIMATING", quality
+                # 초기 후보는 즉시 표시합니다. 큰 변화만 두 번 확인하고 평소에는 평활화합니다.
+                accept = (self.bpm is None or abs(raw - self.bpm) <= 15
+                          or (len(self.candidates) >= 2 and np.ptp(list(self.candidates)[-2:]) <= 8))
+                if accept:
                     candidate = float(np.median(self.candidates))
                     if self.bpm is None or abs(candidate - self.bpm) > 12:
                         self.bpm = candidate
                     else:
                         self.bpm = 0.65 * self.bpm + 0.35 * candidate
-                    self.last_good = now
-                    self.status = "MEASURING"
-        if now - self.last_good > 1.5:
+                    self.last_update = now
+                    self.waveform = wave
+                    self.status = "ESTIMATING - WEAK SIGNAL" if quality == "WEAK" else "MEASURING"
+                else:
+                    self.status = "CHECKING CHANGE"
+        age = now - self.last_update
+        if age > 2.5:
             self.bpm = None
+            self.waveform = None
+        elif self.bpm is not None and age >= 0.75:
+            self.status = "LAST VALUE %.1fs - CHECK SIGNAL" % age
+            self.quality = "LAST"
         return self.bpm
 
 
@@ -491,7 +536,7 @@ def draw_panel(display, meter, bpm, status, fps):
     overlay = display.copy()
     cv2.rectangle(overlay, (0, 0), (panel_width, 170), (18, 22, 28), -1)
     cv2.addWeighted(overlay, 0.78, display, 0.22, 0, dst=display)
-    color = (90, 230, 120) if bpm is not None else (80, 215, 255)
+    color = (90, 230, 120) if bpm is not None and meter.quality in ("GOOD", "FAIR") else (80, 215, 255)
     draw_text(display, "ESTIMATED HEART RATE", (18, 27), (185, 190, 200), 0.52)
     draw_text(display, "-- BPM" if bpm is None else "~%d BPM" % round(bpm),
               (16, 80), color, 1.35, 2)
