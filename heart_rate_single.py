@@ -499,7 +499,7 @@ class PulseMeter:
                 if self.candidates and abs(raw - np.median(self.candidates)) > 8:
                     self.candidates.clear()
                 self.candidates.append(raw)
-                self.status, self.quality = "ESTIMATING", quality
+                self.status, self.quality = "MEASURING", quality
                 # 초기 후보는 즉시 표시합니다. 큰 변화만 두 번 확인하고 평소에는 평활화합니다.
                 accept = (self.bpm is None or abs(raw - self.bpm) <= 15
                           or (len(self.candidates) >= 2 and np.ptp(list(self.candidates)[-2:]) <= 8))
@@ -511,7 +511,7 @@ class PulseMeter:
                         self.bpm = 0.65 * self.bpm + 0.35 * candidate
                     self.last_update = now
                     self.waveform = wave
-                    self.status = "ESTIMATING - WEAK SIGNAL" if quality == "WEAK" else "MEASURING"
+                    self.status = "MEASURING - WEAK SIGNAL" if quality == "WEAK" else "MEASURING"
                 else:
                     self.status = "CHECKING CHANGE"
         age = now - self.last_update
@@ -537,8 +537,8 @@ def draw_panel(display, meter, bpm, status, fps):
     cv2.rectangle(overlay, (0, 0), (panel_width, 170), (18, 22, 28), -1)
     cv2.addWeighted(overlay, 0.78, display, 0.22, 0, dst=display)
     color = (90, 230, 120) if bpm is not None and meter.quality in ("GOOD", "FAIR") else (80, 215, 255)
-    draw_text(display, "ESTIMATED HEART RATE", (18, 27), (185, 190, 200), 0.52)
-    draw_text(display, "-- BPM" if bpm is None else "~%d BPM" % round(bpm),
+    draw_text(display, "HEART RATE", (18, 27), (185, 190, 200), 0.52)
+    draw_text(display, "-- BPM" if bpm is None else "%d BPM" % round(bpm),
               (16, 80), color, 1.35, 2)
     draw_text(display, status, (18, 111), color, 0.54)
     draw_text(display, "SIGNAL: %s   |   FPS: %.1f" % (meter.quality, fps), (18, 140), scale=0.50)
