@@ -1,13 +1,11 @@
-"""Jetson CSI 심박 측정 최종본. 실행: python3 heart_rate_single.py
+"""Jetson CSI 심박 추정. 실행: python3 heart_rate_single.py
 화면은 자동으로 상하 반전됩니다. 종료: Q 또는 Esc.
 POS/RGB 신호 분석, 피부 경계선 표시. 필요: 기존 JetPack OpenCV, NumPy.
-최초 측정은 얼굴을 고정한 뒤 약 8~10초가 필요합니다. 교육용 추정기입니다.
-진단: 20초 정도 실행한 뒤 Q로 종료하면 같은 폴더에 rppg_samples.csv를 저장합니다.
-영상이 아니라 시간·피부 RGB 평균값·상태만 기록합니다.
+최초 추정은 얼굴을 고정한 뒤 약 8~10초가 필요합니다.
+판정 기준을 완화한 교육용 추정기이므로 신호가 약할 때 오차가 커질 수 있습니다.
 """
 from collections import deque
 from pathlib import Path
-import csv
 import time
 
 import cv2
@@ -23,6 +21,10 @@ PIPELINE = (
     "video/x-raw, format=BGR ! "
     "appsink"
 )
+
+MIN_SIGNAL_STD = 1e-7
+MIN_PEAK_FRACTION = 0.25
+MIN_PEAK_SNR_DB = 6.0
 
 
 def load_face_model():
@@ -186,12 +188,12 @@ def pos_signal(rgb, fs):
 
 
 def spectral_bpm(values, fs):
-    """심박 대역의 피크 선명도와 반복성을 검사합니다. 조건 불충족 시 숫자를 만들지 않습니다."""
+    """완화한 피크 기준으로 BPM을 추정합니다. 평탄한 신호는 제외합니다."""
     values = np.asarray(values, dtype=np.float64)
     x = np.linspace(-1, 1, len(values))
     values = values - values.mean() - x * np.dot(x, values) / np.dot(x, x)
     std = values.std()
-    if not np.isfinite(std) or std < 1e-6:
+    if not np.isfinite(std) or std < MIN_SIGNAL_STD:
         return None
     spectrum = np.fft.rfft(values / std * np.hamming(len(values)), n=2048)
     power = np.abs(spectrum) ** 2
@@ -209,16 +211,8 @@ def spectral_bpm(values, fs):
     fraction = power[near].sum() / max(power[band].sum(), 1e-30)
     noise = np.median(power[background]) if np.any(background) else power[band].mean()
     snr = 10 * np.log10(max(power[peak], 1e-30) / max(noise, 1e-30))
-    if fraction < 0.45 or snr < 12 or not 45 <= peak_hz * 60 <= 200:
+    if fraction < MIN_PEAK_FRACTION or snr < MIN_PEAK_SNR_DB or not 45 <= peak_hz * 60 <= 200:
         return None
-    # 주파수 대역 밖 성분을 제거한 신호에서 한 박동·두 박동 뒤의 반복성도 확인합니다.
-    wave = np.fft.irfft(spectrum * band, n=2048)[:len(values)]
-    for beat, minimum in ((1, 0.35), (2, 0.20)):
-        lag = max(1, round(beat * fs / peak_hz))
-        first, second = wave[:-lag], wave[lag:]
-        correlation = np.dot(first, second) / max(np.linalg.norm(first) * np.linalg.norm(second), 1e-30)
-        if correlation < minimum:
-            return None
     return float(peak_hz * 60)
 
 
@@ -294,8 +288,6 @@ def draw_text(frame, text, y, color=(255, 255, 255), scale=0.65):
 
 def main():
     cap = cv2.VideoCapture(PIPELINE, cv2.CAP_GSTREAMER)
-    records = deque(maxlen=1200)
-    started = time.monotonic()
     try:
         if not cap.isOpened():
             raise RuntimeError("CSI 카메라를 열 수 없습니다. 기존 카메라 테스트를 먼저 종료하세요.")
@@ -315,13 +307,11 @@ def main():
             last_frame = now
             box, state = tracker.find(frame, now)
             mask = None
-            rgb = (None, None, None)
             if box is not None and state == "READY":
                 crop, mask, enough = skin_mask(frame, box, kernel)
                 if enough:
                     b, g, r, _ = cv2.mean(crop, mask=mask)
-                    rgb = (r, g, b)
-                    meter.add(rgb, now)
+                    meter.add((r, g, b), now)
                     bpm, status = meter.estimate(now)
                 else:
                     if meter.samples and now - meter.samples[-1][0] > 0.30:
@@ -331,7 +321,6 @@ def main():
                 if state == "KEEP STILL" or (meter.samples and now - meter.samples[-1][0] > 0.30):
                     meter.reset()
                 bpm, status = None, state
-            records.append((round(now - started, 6), *rgb, round(fps, 2), status))
             display = frame.copy()  # 화면에 그리는 내용이 원본 측정 픽셀에 섞이지 않게 합니다.
             if box is not None:
                 x, y, w, h = box
@@ -339,7 +328,7 @@ def main():
                 if mask is not None:
                     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                     cv2.drawContours(display[y:y + h, x:x + w], contours, -1, (255, 220, 0), 1)
-            draw_text(display, "BPM: " + ("--" if bpm is None else str(round(bpm))), 40, (0, 0, 255), 1.0)
+            draw_text(display, "BPM: " + ("--" if bpm is None else "~" + str(round(bpm))), 40, (0, 0, 255), 1.0)
             draw_text(display, status, 75, (60, 240, 255))
             draw_text(display, "FPS: %.1f | Q / ESC: Quit" % fps, 105, scale=0.55)
             cv2.imshow("Heart Rate Monitor", display)
@@ -348,13 +337,6 @@ def main():
     finally:
         cap.release()
         cv2.destroyAllWindows()
-        if records:
-            destination = Path(__file__).resolve().with_name("rppg_samples.csv")
-            with destination.open("w", newline="", encoding="utf-8") as file:
-                writer = csv.writer(file)
-                writer.writerow(("time_s", "r", "g", "b", "fps", "state"))
-                writer.writerows(records)
-            print("신호 진단 파일 저장:", destination)
 
 
 if __name__ == "__main__":
