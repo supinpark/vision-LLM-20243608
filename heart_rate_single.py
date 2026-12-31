@@ -1,8 +1,13 @@
-"""Jetson CSI 심박 추정. 실행: python3 heart_rate_single.py
-화면은 자동으로 상하 반전됩니다. 종료: Q 또는 Esc.
-POS/RGB 신호 분석, 피부 경계선 표시. 필요: 기존 JetPack OpenCV, NumPy.
-최초 추정은 얼굴을 고정한 뒤 약 8~10초가 필요합니다.
-판정 기준을 완화한 교육용 추정기이므로 신호가 약할 때 오차가 커질 수 있습니다.
+"""Jetson CSI 카메라 기반 심박 추정기. 실행: python3 'heart_rate_single(2).py'
+
+기존 JetPack의 OpenCV와 NumPy만 사용합니다. 추가 모델/패키지 다운로드 없음.
+화면 상하 반전 유지. Q/Esc: 종료, R: 재측정.
+정면의 얼굴을 밝고 일정한 조명에서 약 12초간 고정하세요.
+숫자는 카메라 영상에서 얻은 추정값이며, SIGNAL은 정확도 확률이 아닙니다.
+실제 BPM 오차는 같은 시각의 접촉식 기준 장치와 비교해야 알 수 있습니다.
+
+참고: Wang et al., Algorithmic Principles of Remote PPG (2017),
+de Haan & Jeanne, Robust pulse rate from chrominance-based rPPG (2013).
 """
 from collections import deque
 from pathlib import Path
@@ -15,325 +20,549 @@ import numpy as np
 PIPELINE = (
     "nvarguscamerasrc sensor-id=0 ! "
     "video/x-raw(memory:NVMM), width=1280, height=720, framerate=30/1 ! "
-    "nvvidconv ! "
-    "video/x-raw, format=BGRx ! "
-    "videoconvert ! "
-    "video/x-raw, format=BGR ! "
-    "appsink"
+    "nvvidconv ! video/x-raw, format=BGRx ! "
+    "videoconvert ! video/x-raw, format=BGR ! "
+    "appsink max-buffers=1 drop=true sync=false"
+)
+FLIP_CODE = 0
+WINDOW_SECONDS = 12.0
+MIN_SECONDS = 10.0
+MAX_GAP = 0.45
+BPM_RANGE = (45.0, 200.0)
+REGIONS = (
+    (0.30, 0.13, 0.70, 0.29),   # forehead
+    (0.12, 0.48, 0.40, 0.71),   # left cheek
+    (0.60, 0.48, 0.88, 0.71),   # right cheek
 )
 
-MIN_SIGNAL_STD = 1e-7
-MIN_PEAK_FRACTION = 0.25
-MIN_PEAK_SNR_DB = 6.0
 
-
-def load_face_model():
-    filename = "haarcascade_frontalface_default.xml"
-    paths = [Path(folder) / filename for folder in (
+def load_face_models():
+    folders = [Path(__file__).resolve().parent]
+    if hasattr(cv2, "data"):
+        folders.append(Path(cv2.data.haarcascades))
+    folders.extend(Path(p) for p in (
         "/usr/share/opencv4/haarcascades", "/usr/share/opencv/haarcascades",
         "/usr/local/share/opencv4/haarcascades", "/usr/local/share/opencv/haarcascades",
-    )]
-    if hasattr(cv2, "data"):
-        paths.insert(0, Path(cv2.data.haarcascades) / filename)
-    for path in paths:
-        if path.is_file():
-            model = cv2.CascadeClassifier(str(path))
-            if not model.empty():
-                return model
-    raise RuntimeError("얼굴 검출용 haarcascade_frontalface_default.xml을 찾지 못했습니다.")
+    ))
+    models = []
+    for filename in ("haarcascade_frontalface_alt2.xml", "haarcascade_frontalface_default.xml"):
+        for folder in folders:
+            path = folder / filename
+            if path.is_file():
+                model = cv2.CascadeClassifier(str(path))
+                if not model.empty():
+                    models.append(model)
+                    break
+    if not models:
+        raise RuntimeError("얼굴 검출용 haarcascade_frontalface XML 파일을 찾지 못했습니다.")
+    return models
+
+
+def overlap(first, second):
+    left, top = np.maximum(first[:2], second[:2])
+    right, bottom = np.minimum(first[:2] + first[2:], second[:2] + second[2:])
+    area = max(0.0, right - left) * max(0.0, bottom - top)
+    return area / max(float(np.prod(first[2:]) + np.prod(second[2:]) - area), 1.0)
+
+
+def transform_box(box, matrix):
+    """중심/크기를 변환합니다. 작은 회전으로 사각형 크기가 계속 커지지 않게 합니다."""
+    center = box[:2] + box[2:] / 2
+    center = matrix[:, :2] @ center + matrix[:, 2]
+    size = box[2:] * np.hypot(matrix[0, 0], matrix[1, 0])
+    return np.r_[center - size / 2, size].astype(np.float32)
 
 
 class FaceTracker:
-    """얼굴 재검출 사이에는 실제 영상의 특징점을 추적합니다."""
-
     def __init__(self):
-        self.model = load_face_model()
+        self.models = load_face_models()
         self.clahe = cv2.createCLAHE(2.0, (8, 8))
         self.box = self.previous_gray = self.points = None
-        self.frames = 0
-        self.last_seen = -np.inf
-        self.stable_after = 0.0
-
-    @staticmethod
-    def overlap(first, second):
-        left, top = np.maximum(first[:2], second[:2])
-        right, bottom = np.minimum(first[:2] + first[2:], second[:2] + second[2:])
-        intersection = max(0, right - left) * max(0, bottom - top)
-        return intersection / max(first[2] * first[3] + second[2] * second[3] - intersection, 1)
+        self.last_detection = self.last_search = self.last_global = -np.inf
+        self.last_frame = self.stable_after = 0.0
+        self.frames = self.subject_id = 0
 
     def track_points(self, gray):
-        if self.box is None or self.points is None or len(self.points) < 8 or self.previous_gray is None:
-            return None, False
-        if self.previous_gray.shape != gray.shape:
-            return None, False
-        params = dict(winSize=(21, 21), maxLevel=2,
-                      criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.02))
-        moved, status, _ = cv2.calcOpticalFlowPyrLK(self.previous_gray, gray, self.points, None, **params)
-        if moved is None or status is None:
-            return None, False
-        good = (status.ravel() == 1) & np.all(np.isfinite(moved.reshape(-1, 2)), axis=1)
+        if (self.box is None or self.points is None or len(self.points) < 8
+                or self.previous_gray is None or self.previous_gray.shape != gray.shape):
+            return None
+        params = dict(winSize=(21, 21), maxLevel=3,
+                      criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 25, 0.02))
+        moved, valid, _ = cv2.calcOpticalFlowPyrLK(self.previous_gray, gray, self.points, None, **params)
+        if moved is None or valid is None:
+            return None
+        good = (valid.ravel() == 1) & np.isfinite(moved.reshape(-1, 2)).all(axis=1)
         before, after = self.points[good], moved[good]
         if len(after) < 8:
-            return None, False
-        backward, status, _ = cv2.calcOpticalFlowPyrLK(gray, self.previous_gray, after, None, **params)
-        if backward is None or status is None:
-            return None, False
-        good = (status.ravel() == 1) & (np.linalg.norm((backward - before).reshape(-1, 2), axis=1) < 1.5)
-        if np.count_nonzero(good) < max(8, len(self.points) // 2):
-            return None, False
-        delta = np.median((after[good] - before[good]).reshape(-1, 2), axis=0)
-        self.points = after[good].astype(np.float32)
-        box = self.box.copy()
-        box[:2] += delta
-        large_motion = np.linalg.norm(delta) / max(np.sqrt(box[2] * box[3]), 1) > 0.20
-        return box, large_motion
+            return None
+        backward, valid, _ = cv2.calcOpticalFlowPyrLK(gray, self.previous_gray, after, None, **params)
+        if backward is None or valid is None:
+            return None
+        good = ((valid.ravel() == 1)
+                & np.isfinite(backward.reshape(-1, 2)).all(axis=1)
+                & (np.linalg.norm((backward - before).reshape(-1, 2), axis=1) < 1.2))
+        if np.count_nonzero(good) < max(8, int(0.5 * len(self.points))):
+            return None
+        matrix, inliers = cv2.estimateAffinePartial2D(
+            before[good], after[good], method=cv2.RANSAC,
+            ransacReprojThreshold=1.8, maxIters=100, confidence=0.98)
+        if matrix is None or inliers is None or not np.isfinite(matrix).all():
+            return None
+        keep = inliers.ravel().astype(bool)
+        scale = np.hypot(matrix[0, 0], matrix[1, 0])
+        angle = abs(np.degrees(np.arctan2(matrix[1, 0], matrix[0, 0])))
+        if np.count_nonzero(keep) < 8 or keep.mean() < 0.65 or not 0.88 < scale < 1.12 or angle > 10:
+            return None
+        self.points = after[good][keep].astype(np.float32)
+        return transform_box(self.box, matrix)
 
     def refresh_points(self, gray):
         x, y, w, h = self.box
         height, width = gray.shape
         mask = np.zeros_like(gray)
-        left, right = max(0, int(x + 0.1 * w)), min(width, int(x + 0.9 * w))
-        top, bottom = max(0, int(y + 0.1 * h)), min(height, int(y + 0.9 * h))
-        mask[top:bottom, left:right] = 255
-        self.points = cv2.goodFeaturesToTrack(gray, maxCorners=60, qualityLevel=0.01,
-                                             minDistance=5, mask=mask, blockSize=5)
+        left, right = max(0, int(x + 0.12 * w)), min(width, int(x + 0.88 * w))
+        top, bottom = max(0, int(y + 0.15 * h)), min(height, int(y + 0.83 * h))
+        if right > left and bottom > top:
+            mask[top:bottom, left:right] = 255
+        self.points = cv2.goodFeaturesToTrack(
+            gray, maxCorners=80, qualityLevel=0.01, minDistance=5, mask=mask, blockSize=5)
+
+    def detect(self, gray, reference, now):
+        height, width = gray.shape
+        searches = []
+        if reference is not None:
+            x, y, w, h = reference
+            left, top = max(0, int(x - 0.35 * w)), max(0, int(y - 0.35 * h))
+            right, bottom = min(width, int(x + 1.35 * w)), min(height, int(y + 1.35 * h))
+            if right > left and bottom > top:
+                searches.append((left, top, right, bottom))
+        if reference is None or now - self.last_global >= 0.75:
+            searches.append((0, 0, width, height))
+            self.last_global = now
+        for left, top, right, bottom in searches:
+            image = self.clahe.apply(gray[top:bottom, left:right])
+            minimum = 32 if reference is None else max(28, int(min(reference[2:]) * 0.65))
+            faces = []
+            for model in self.models:
+                faces = model.detectMultiScale(image, scaleFactor=1.07, minNeighbors=4,
+                                               minSize=(minimum, minimum))
+                if len(faces):
+                    break
+            candidates = [np.array((x + left, y + top, w, h), np.float32) for x, y, w, h in faces]
+            if reference is None and candidates:
+                return max(candidates, key=lambda b: b[2] * b[3])
+            matching = [b for b in candidates if overlap(reference, b) >= 0.25]
+            if matching:
+                return max(matching, key=lambda b: overlap(reference, b))
+        return None
 
     def find(self, frame, now):
         height, width = frame.shape[:2]
-        scale = min(1.0, 640 / width)
+        scale = min(1.0, 640.0 / width)
         small = cv2.resize(frame, (round(width * scale), round(height * scale)))
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         self.frames += 1
-        tracked, large_motion = self.track_points(gray)
-        reference = tracked if tracked is not None else self.box
+        dt = max(1 / 60, now - self.last_frame) if self.last_frame else 1 / 30
+        self.last_frame = now
+        old = None if self.box is None else self.box.copy()
+        # 오랫동안 재검출되지 않은 특징점과 이전 측정은 이어 쓰지 않습니다.
+        expired = now - self.last_detection > 1.5
+        tracked = None if expired or dt > MAX_GAP else self.track_points(gray)
+        reference = tracked if tracked is not None else (None if expired else self.box)
         detected = None
-        if tracked is None or self.frames % 4 == 0:
-            faces = self.model.detectMultiScale(self.clahe.apply(gray), 1.1, 3, minSize=(35, 35))
-            if len(faces) == 0:
-                faces = self.model.detectMultiScale(cv2.equalizeHist(gray), 1.1, 3, minSize=(35, 35))
-            if len(faces):
-                faces = [np.asarray(box, dtype=np.float32) for box in faces]
-                candidate = max(faces, key=lambda b: b[2] * b[3]) if reference is None else max(faces, key=lambda b: self.overlap(reference, b))
-                if reference is None or self.overlap(reference, candidate) >= 0.20:
-                    detected = candidate
-                elif now - self.last_seen > 0.8:
-                    detected = max(faces, key=lambda b: b[2] * b[3])
-        new_face = detected is not None and (reference is None or self.overlap(reference, detected) < 0.20)
+        if now - self.last_search >= (0.22 if reference is not None else 0.12):
+            self.last_search = now
+            detected = self.detect(gray, reference, now)
+        new_subject = detected is not None and reference is None
         if detected is not None:
-            if tracked is None and reference is not None:
-                jump = np.linalg.norm(detected[:2] + detected[2:] / 2 - reference[:2] - reference[2:] / 2)
-                large_motion = jump / max(np.sqrt(reference[2] * reference[3]), 1) > 0.30
-            self.last_seen = now
-            box = detected if new_face or tracked is None else 0.85 * tracked + 0.15 * detected
+            self.last_detection = now
+            box = detected if tracked is None else 0.90 * tracked + 0.10 * detected
         else:
             box = tracked
-        # 특징점이 배경으로 넘어가 계속 얼굴로 처리되지 않도록 재검출 시각도 확인합니다.
-        if box is None or now - self.last_seen > 0.8:
-            if now - self.last_seen > 0.8:
+        if box is None or now - self.last_detection > 1.5:
+            if expired:
                 self.box = None
             self.points = None
             self.previous_gray = gray
             return None, "FACE NOT FOUND"
-        if new_face or large_motion:
-            self.stable_after = now + 0.35
+        if new_subject:
+            self.subject_id += 1
+            self.stable_after = now + 0.5
+        elif old is not None:
+            distance = np.linalg.norm(box[:2] + box[2:] / 2 - old[:2] - old[2:] / 2)
+            motion = distance / max(float(np.sqrt(np.prod(old[2:]))), 1.0)
+            zoom = abs(np.log(max(float(box[2] / old[2]), 1e-6)))
+            if motion > max(0.035, 0.65 * dt) or zoom > max(0.025, 0.45 * dt):
+                self.stable_after = now + 0.5
         self.box = box
-        if new_face or tracked is None or self.points is None or len(self.points) < 20 or self.frames % 12 == 0:
+        if (new_subject or tracked is None or self.points is None
+                or len(self.points) < 24 or self.frames % 15 == 0):
             self.refresh_points(gray)
         self.previous_gray = gray
         x, y, w, h = np.rint(box / scale).astype(int)
         x1, y1, x2, y2 = max(0, x), max(0, y), min(width, x + w), min(height, y + h)
-        if x2 <= x1 or y2 <= y1:
-            self.box = self.points = None
-            return None, "FACE NOT FOUND"
+        if x2 <= x1 or y2 <= y1 or x2 - x1 < 0.90 * w or y2 - y1 < 0.90 * h:
+            return None, "CENTER YOUR FACE"
+        if min(x2 - x1, y2 - y1) < 110:
+            return (x1, y1, x2 - x1, y2 - y1), "MOVE CLOSER"
         return (x1, y1, x2 - x1, y2 - y1), "KEEP STILL" if now < self.stable_after else "READY"
 
 
-
-
-def skin_mask(frame, box, kernel):
-    """원본 영상의 이마와 두 볼에서 피부 픽셀만 선택합니다."""
+def skin_samples(frame, box, kernel):
+    """이마/양 볼을 따로 측정합니다. 검출용 보정 영상은 측정에 쓰지 않습니다."""
     x, y, w, h = box
     crop = frame[y:y + h, x:x + w]
-    allowed = np.zeros((h, w), dtype=np.uint8)
-    for left, top, right, bottom in (
-        (0.30, 0.14, 0.70, 0.30), (0.13, 0.48, 0.40, 0.72), (0.60, 0.48, 0.87, 0.72),
-    ):
-        allowed[int(h * top):int(h * bottom), int(w * left):int(w * right)] = 255
-    mask = cv2.inRange(cv2.cvtColor(crop, cv2.COLOR_BGR2YCrCb), np.array([0, 133, 77], np.uint8), np.array([255, 173, 127], np.uint8))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-    mask = cv2.bitwise_and(mask, allowed)
-    enough = cv2.countNonZero(mask) >= 150 and cv2.countNonZero(mask) / max(1, cv2.countNonZero(allowed)) >= 0.25
-    return crop, mask, enough
+    ycc = cv2.cvtColor(crop, cv2.COLOR_BGR2YCrCb)
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    allowed = np.zeros((h, w), np.uint8)
+    rectangles = []
+    for left, top, right, bottom in REGIONS:
+        rect = (int(w * left), int(h * top), int(w * right), int(h * bottom))
+        rectangles.append(rect)
+        a, b, c, d = rect
+        allowed[b:d, a:c] = 255
+    broad = ((ycc[:, :, 0] > 25) & (ycc[:, :, 0] < 235)
+             & (ycc[:, :, 1] > 105) & (ycc[:, :, 1] < 190)
+             & (ycc[:, :, 2] > 60) & (ycc[:, :, 2] < 155)
+             & (hsv[:, :, 1] > 10) & (hsv[:, :, 1] < 235) & (allowed > 0))
+    colors = ycc[:, :, 1:][broad].astype(float)
+    mask = np.zeros((h, w), np.uint8)
+    if len(colors) >= 120:
+        center = np.median(colors, axis=0)
+        spread = np.maximum(12.0, 3.5 * np.median(np.abs(colors - center), axis=0))
+        mask[broad & (np.abs(ycc[:, :, 1:].astype(float) - center) <= spread).all(axis=2)] = 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.bitwise_and(mask, allowed)
+    rgb = np.full((3, 3), np.nan)
+    for index, (left, top, right, bottom) in enumerate(rectangles):
+        selected = mask[top:bottom, left:right]
+        area = max(1, selected.size)
+        if cv2.countNonZero(selected) >= max(60, 0.30 * area):
+            b, g, r, _ = cv2.mean(crop[top:bottom, left:right], mask=selected)
+            rgb[index] = (r, g, b)
+    level = float(np.median(ycc[:, :, 0][allowed > 0]))
+    if level < 45:
+        state = "ADD FRONT LIGHT"
+    elif level > 220 or np.mean(ycc[:, :, 0][allowed > 0] >= 245) > 0.12:
+        state = "AVOID STRONG LIGHT"
+    elif np.isfinite(rgb).all(axis=1).sum() < 2:
+        state = "SHOW FOREHEAD / CHEEKS"
+    else:
+        state = "READY"
+    return rgb, mask, state
 
 
-def pos_signal(rgb, fs):
-    """친구 코드의 POS 투영과 가중 overlap-add 정규화를 적용합니다."""
-    length = max(8, round(1.6 * fs))
-    windows = np.lib.stride_tricks.sliding_window_view(rgb, length, axis=0)
-    windows = np.moveaxis(windows, -1, 1)
-    normalized = windows / np.maximum(windows.mean(axis=1, keepdims=True), 1e-6)
-    r, g, b = normalized[:, :, 0], normalized[:, :, 1], normalized[:, :, 2]
-    first, second = g - b, g + b - 2 * r
-    std1, std2 = first.std(axis=1), second.std(axis=1)
-    alpha = np.divide(std1, std2, out=np.zeros_like(std1), where=std2 > 1e-8)
-    pulses = first + alpha[:, None] * second
-    pulses -= pulses.mean(axis=1, keepdims=True)
-    weight = np.hanning(length)
-    total, weights = np.zeros(len(rgb)), np.zeros(len(rgb))
-    for index, pulse in enumerate(pulses):
-        total[index:index + length] += pulse * weight
-        weights[index:index + length] += weight
-    return np.divide(total, weights, out=np.zeros_like(total), where=weights > 1e-8)
-
-
-def spectral_bpm(values, fs):
-    """완화한 피크 기준으로 BPM을 추정합니다. 평탄한 신호는 제외합니다."""
+def detrend(values):
     values = np.asarray(values, dtype=np.float64)
-    x = np.linspace(-1, 1, len(values))
-    values = values - values.mean() - x * np.dot(x, values) / np.dot(x, x)
-    std = values.std()
-    if not np.isfinite(std) or std < MIN_SIGNAL_STD:
+    x = np.linspace(-1.0, 1.0, len(values))
+    return values - values.mean() - x * np.dot(x, values) / max(np.dot(x, x), 1e-12)
+
+
+def color_signals(rgb, fs):
+    """POS/CHROM의 지역 정규화와 가중 overlap-add. 구형 NumPy에서도 동작."""
+    length = min(len(rgb), max(8, round(1.6 * fs)))
+    step = max(1, round(0.20 * fs))
+    starts = list(range(0, len(rgb) - length + 1, step))
+    if starts[-1] != len(rgb) - length:
+        starts.append(len(rgb) - length)
+    weight = np.hanning(length)
+    totals = np.zeros((2, len(rgb)))
+    weights = np.zeros(len(rgb))
+    for start in starts:
+        part = rgb[start:start + length]
+        part = part / np.maximum(part.mean(axis=0), 1e-6) - 1.0
+        r, g, b = part.T
+        for index, (first, second, sign) in enumerate((
+                (g - b, g + b - 2 * r, 1.0),
+                (3 * r - 2 * g, 1.5 * r + g - 1.5 * b, -1.0))):
+            alpha = first.std() / max(second.std(), 1e-10)
+            pulse = first + sign * alpha * second
+            totals[index, start:start + length] += (pulse - pulse.mean()) * weight
+        weights[start:start + length] += weight
+    return np.divide(totals, weights, out=np.zeros_like(totals), where=weights > 1e-8)
+
+
+def periodicity(values, lag):
+    lag = int(lag)
+    if lag < 1 or lag >= len(values) - 2:
+        return 0.0
+    first, second = values[:-lag], values[lag:]
+    return float(np.dot(first, second) / max(np.linalg.norm(first) * np.linalg.norm(second), 1e-15))
+
+
+def spectral_estimate(values, fs):
+    values = detrend(values)
+    std = float(values.std())
+    if not np.isfinite(std) or std < 1e-5 or len(values) < 48:
         return None
-    spectrum = np.fft.rfft(values / std * np.hamming(len(values)), n=2048)
-    power = np.abs(spectrum) ** 2
-    frequencies = np.fft.rfftfreq(2048, 1 / fs)
-    band = (frequencies >= 0.7) & (frequencies <= 3.5)
+    nfft = max(2048, 1 << int(np.ceil(np.log2(len(values) * 4))))
+    freq = np.fft.rfftfreq(nfft, 1 / fs)
+    power = np.abs(np.fft.rfft(values / std * np.hanning(len(values)), nfft)) ** 2
+    band = (freq >= BPM_RANGE[0] / 60) & (freq <= BPM_RANGE[1] / 60)
     indices = np.flatnonzero(band)
-    peak = int(indices[np.argmax(power[band])])
-    left, center, right = np.log(np.maximum(power[peak - 1:peak + 2], 1e-30))
-    denominator = left - 2 * center + right
-    offset = 0.0 if abs(denominator) < 1e-12 else np.clip(0.5 * (left - right) / denominator, -0.5, 0.5)
-    peak_hz = (peak + offset) * fs / 2048
-    duration = (len(values) - 1) / fs
-    near = (np.abs(frequencies - peak_hz) <= max(0.10, 1 / duration)) & band
-    background = band & (np.abs(frequencies - peak_hz) > 2 / duration)
-    fraction = power[near].sum() / max(power[band].sum(), 1e-30)
-    noise = np.median(power[background]) if np.any(background) else power[band].mean()
-    snr = 10 * np.log10(max(power[peak], 1e-30) / max(noise, 1e-30))
-    if fraction < MIN_PEAK_FRACTION or snr < MIN_PEAK_SNR_DB or not 45 <= peak_hz * 60 <= 200:
+    if len(indices) < 3:
         return None
-    return float(peak_hz * 60)
+    peak = int(indices[np.argmax(power[band])])
+    if peak == indices[0] or peak == indices[-1]:
+        return None
+    left, center, right = np.log(np.maximum(power[peak - 1:peak + 2], 1e-30))
+    divisor = left - 2 * center + right
+    offset = 0.0 if abs(divisor) < 1e-12 else np.clip(0.5 * (left - right) / divisor, -0.5, 0.5)
+    hz = (peak + offset) * fs / nfft
+    duration = (len(values) - 1) / fs
+    radius = max(0.10, 1.2 / duration)
+    near = band & (np.abs(freq - hz) <= radius)
+    concentration = float(power[near].sum() / max(power[band].sum(), 1e-30))
+    noise = band & (np.abs(freq - hz) > 2.0 / duration)
+    noise_power = np.median(power[noise]) if np.any(noise) else power[band].mean()
+    prominence = float(10 * np.log10(max(power[peak], 1e-30) / max(noise_power, 1e-30)))
+    # 넓은 대역에서 자기상관을 검사합니다. 선택한 피크만 통과시키면 잡음도 주기적으로 보입니다.
+    raw_freq = np.fft.rfftfreq(len(values), 1 / fs)
+    smooth = np.fft.irfft(np.fft.rfft(values) * ((raw_freq >= 0.6) & (raw_freq <= 3.7)), len(values))
+    expected = fs / hz
+    lags = np.arange(max(1, int(expected * 0.85)), int(expected * 1.15) + 2)
+    correlations = np.array([periodicity(smooth, lag) for lag in lags])
+    best = int(lags[np.argmax(correlations)])
+    correlation = float(correlations.max())
+    a, b, c = (periodicity(smooth, best + shift) for shift in (-1, 0, 1))
+    curvature = a - 2 * b + c
+    shift = 0.0 if curvature >= -1e-10 else float(np.clip(0.5 * (a - c) / curvature, -0.5, 0.5))
+    acf_bpm = 60 * fs / (best + shift)
+    bpm = 60 * hz
+    if (concentration < 0.45 or prominence < 9.0 or correlation < 0.45
+            or abs(acf_bpm - bpm) > max(7.0, 0.06 * bpm)):
+        return None
+    # 약한 기본 주파수와 강한 2차 고조파가 동시에 있으면 두 배 BPM을 확정하지 않습니다.
+    half = band & (np.abs(freq - hz / 2) <= radius)
+    if (hz / 2 >= BPM_RANGE[0] / 60 and np.any(half)
+            and power[half].max() > 0.25 * power[peak]
+            and periodicity(smooth, round(2 * expected)) > correlation + 0.10):
+        return None
+    return dict(bpm=float(bpm), concentration=concentration, periodicity=correlation,
+                score=float(0.6 * concentration + 0.4 * max(0, correlation)), wave=smooth)
+
+
+def analyse_window(times, colors, positions):
+    duration = times[-1] - times[0]
+    fs = min(30.0, (len(times) - 1) / duration)
+    if fs < 8.0:
+        return None, "LOW FPS", None
+    count = round(duration * fs) + 1
+    grid = np.linspace(times[0], times[-1], count)
+    fs = (count - 1) / duration
+    margin = max(1, round(0.3 * fs))
+    results, waveform = [], None
+    for region in range(3):
+        valid = np.isfinite(colors[:, region]).all(axis=1)
+        good_times = times[valid]
+        if (valid.mean() < 0.90 or len(good_times) < 64
+                or good_times[0] - times[0] > 0.15 or times[-1] - good_times[-1] > 0.15
+                or np.max(np.diff(good_times)) > MAX_GAP):
+            continue
+        rgb = np.column_stack([np.interp(grid, good_times, colors[valid, region, channel])
+                               for channel in range(3)])
+        pos, chrom = color_signals(rgb, fs)
+        one = spectral_estimate(pos[margin:-margin], fs)
+        two = spectral_estimate(chrom[margin:-margin], fs)
+        if one is None or two is None or abs(one["bpm"] - two["bpm"]) > 7:
+            continue
+        bpm = (one["bpm"] + two["bpm"]) / 2
+        score = min(one["score"], two["score"])
+        results.append((bpm, score, one["wave"]))
+    if len(results) < 2:
+        return None, "SIGNAL UNSTABLE", None
+    # 세 영역 중 최소 두 영역의 주파수 합의가 필요합니다.
+    groups = [[item for item in results if abs(item[0] - candidate[0]) <= 7]
+              for candidate in results]
+    group = max(groups, key=lambda items: (len(items), sum(item[1] for item in items)))
+    if len(group) < 2 or np.ptp([item[0] for item in group]) > 8:
+        return None, "REGIONS DISAGREE", None
+    bpm = float(np.average([item[0] for item in group], weights=[item[1] for item in group]))
+    # 얼굴 이동의 주기와 심박 후보가 강하게 겹치면 동작 잡음을 의심합니다.
+    for channel in range(3):
+        motion = detrend(np.interp(grid, times, positions[:, channel]))[margin:-margin]
+        if motion.std() < 0.0015:
+            continue
+        f = np.fft.rfftfreq(len(motion), 1 / fs)
+        p = np.abs(np.fft.rfft(motion * np.hanning(len(motion)))) ** 2
+        band = (f >= BPM_RANGE[0] / 60) & (f <= BPM_RANGE[1] / 60)
+        match = band & (np.abs(f - bpm / 60) < max(0.12, 1 / duration))
+        if p[match].sum() / max(p[band].sum(), 1e-30) > 0.55:
+            return None, "KEEP STILL", None
+    best = max(group, key=lambda item: item[1])
+    waveform = best[2]
+    score = float(np.mean([item[1] for item in group]))
+    return (bpm, score), "GOOD" if score >= 0.78 else "FAIR", waveform
 
 
 class PulseMeter:
-    """실제 시간 보간, POS 추출, 연속 피크 확인과 EMA를 담당합니다."""
-
     def __init__(self):
-        self.samples = deque(maxlen=300)
         self.reset()
 
     def reset(self):
-        self.samples.clear()
-        self.bpm = self.candidate = None
-        self.confirmations = 0
+        self.samples = deque()
+        self.candidates = deque(maxlen=3)
+        self.bpm = self.waveform = None
         self.last_analysis = self.last_good = -np.inf
-        self.status = "MEASURING 0%"
+        self.status, self.quality, self.progress = "COLLECTING SIGNAL", "--", 0.0
 
-    def add(self, rgb, now):
-        if not np.all(np.isfinite(rgb)) or np.any(np.asarray(rgb) <= 0):
-            return
-        if self.samples and now <= self.samples[-1][0]:
-            return
-        if self.samples and now - self.samples[-1][0] > 0.30:
-            self.reset()
-        self.samples.append((now, *rgb))
-        while self.samples and now - self.samples[0][0] > 10:
+    def add(self, rgb, now, position):
+        rgb = np.asarray(rgb, float)
+        if rgb.shape != (3, 3) or np.isfinite(rgb).all(axis=1).sum() < 2:
+            return False
+        valid = np.isfinite(rgb).all(axis=1)
+        if np.any(rgb[valid] <= 0) or not np.isfinite(position).all() or not np.isfinite(now):
+            return False
+        if self.samples:
+            previous_time, previous_rgb, _ = self.samples[-1]
+            if now <= previous_time:
+                return False
+            common = valid & np.isfinite(previous_rgb).all(axis=1)
+            light_jump = False
+            if common.any():
+                ratio = rgb[common] / np.maximum(previous_rgb[common], 1e-6)
+                light_jump = abs(float(np.median(ratio)) - 1.0) > 0.08
+            if now - previous_time > MAX_GAP or light_jump:
+                self.reset()
+                if light_jump:
+                    self.status = "LIGHT CHANGED - RESTARTING"
+        self.samples.append((now, rgb.copy(), np.asarray(position, float).copy()))
+        while self.samples and now - self.samples[0][0] > WINDOW_SECONDS:
             self.samples.popleft()
+        return True
+
+    def pause(self, now, status, reset=False):
+        if reset or (self.samples and now - self.samples[-1][0] > MAX_GAP):
+            self.reset()
+        self.status = status
+        self.quality = "--"
+        self.waveform = None
+        self.candidates.clear()
+        self.last_good = -np.inf
+        self.bpm = None
 
     def estimate(self, now):
-        if not self.samples or now - self.samples[-1][0] > 0.30:
+        if not self.samples or now - self.samples[-1][0] > MAX_GAP:
             self.reset()
-            return None, "MEASURING 0%"
-        data = np.asarray(self.samples, dtype=np.float64)
-        duration = data[-1, 0] - data[0, 0]
-        progress = min(1.0, len(data) / 80, duration / 8)
-        if progress < 1:
-            return None, "MEASURING %d%%" % (progress * 100)
-        if now - self.last_analysis >= 0.5:
+            return None
+        times = np.array([sample[0] for sample in self.samples])
+        duration = times[-1] - times[0]
+        self.progress = min(1.0, duration / MIN_SECONDS, len(times) / 80)
+        if self.progress < 1.0:
+            self.status = "COLLECTING SIGNAL  %d%%" % round(100 * self.progress)
+            return None
+        if now - self.last_analysis >= 0.75:
             self.last_analysis = now
-            fs = min(30.0, (len(data) - 1) / duration)
-            if fs < 8:
-                return None, "LOW FPS"
-            count = round(duration * fs) + 1
-            times = np.linspace(data[0, 0], data[-1, 0], count)
-            fs = (count - 1) / duration
-            rgb = np.column_stack([np.interp(times, data[:, 0], data[:, channel]) for channel in (1, 2, 3)])
-            margin = max(1, round(0.15 * fs))
-            candidates = (pos_signal(rgb, fs), rgb[:, 1] / np.maximum(rgb.sum(axis=1), 1e-6))
-            raw_bpm = None
-            for values in candidates:
-                raw_bpm = spectral_bpm(values[margin:-margin], fs)
-                if raw_bpm is not None:
-                    break
-            if raw_bpm is None:
-                self.confirmations = 0
-                self.status = "LOW SIGNAL"
+            colors = np.stack([sample[1] for sample in self.samples])
+            positions = np.stack([sample[2] for sample in self.samples])
+            result, quality, wave = analyse_window(times, colors, positions)
+            self.waveform = wave
+            if result is None:
+                self.candidates.clear()
+                self.status, self.quality = quality, "WEAK"
             else:
-                self.confirmations = self.confirmations + 1 if self.candidate is not None and abs(raw_bpm - self.candidate) < 8 else 1
-                self.candidate = raw_bpm
-                self.status = "MEASURING"
-                if self.confirmations >= 2:
-                    self.bpm = raw_bpm if self.bpm is None else 0.25 * raw_bpm + 0.75 * self.bpm
+                raw, _ = result
+                if self.candidates and abs(raw - np.median(self.candidates)) > 8:
+                    self.candidates.clear()
+                self.candidates.append(raw)
+                self.status, self.quality = "CHECKING CONSISTENCY", quality
+                if len(self.candidates) == 3 and np.ptp(self.candidates) <= 6:
+                    candidate = float(np.median(self.candidates))
+                    if self.bpm is None or abs(candidate - self.bpm) > 12:
+                        self.bpm = candidate
+                    else:
+                        self.bpm = 0.65 * self.bpm + 0.35 * candidate
                     self.last_good = now
+                    self.status = "MEASURING"
         if now - self.last_good > 1.5:
             self.bpm = None
-        return self.bpm, self.status
+        return self.bpm
 
 
-def draw_text(frame, text, y, color=(255, 255, 255), scale=0.65):
-    cv2.putText(frame, text, (20, y), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 4, cv2.LINE_AA)
-    cv2.putText(frame, text, (20, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv2.LINE_AA)
+def draw_text(frame, text, position, color=(240, 240, 240), scale=0.6, thickness=1):
+    cv2.putText(frame, text, position, cv2.FONT_HERSHEY_SIMPLEX, scale, (8, 8, 8),
+                thickness + 2, cv2.LINE_AA)
+    cv2.putText(frame, text, position, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thickness, cv2.LINE_AA)
+
+
+def draw_panel(display, meter, bpm, status, fps):
+    height, width = display.shape[:2]
+    panel_width = min(width, 510)
+    overlay = display.copy()
+    cv2.rectangle(overlay, (0, 0), (panel_width, 170), (18, 22, 28), -1)
+    cv2.addWeighted(overlay, 0.78, display, 0.22, 0, dst=display)
+    color = (90, 230, 120) if bpm is not None else (80, 215, 255)
+    draw_text(display, "ESTIMATED HEART RATE", (18, 27), (185, 190, 200), 0.52)
+    draw_text(display, "-- BPM" if bpm is None else "~%d BPM" % round(bpm),
+              (16, 80), color, 1.35, 2)
+    draw_text(display, status, (18, 111), color, 0.54)
+    draw_text(display, "SIGNAL: %s   |   FPS: %.1f" % (meter.quality, fps), (18, 140), scale=0.50)
+    end = max(20, panel_width - 20)
+    cv2.rectangle(display, (18, 151), (end, 156), (65, 65, 65), -1)
+    if meter.progress > 0:
+        cv2.rectangle(display, (18, 151), (18 + int((end - 18) * meter.progress), 156), color, -1)
+    draw_text(display, "Q / ESC: Quit    R: Restart", (18, height - 17), scale=0.50)
+    if meter.waveform is not None and bpm is not None and height >= 350:
+        wave = np.asarray(meter.waveform[-180:], float)
+        wave = wave / max(float(np.percentile(np.abs(wave), 95)), 1e-8)
+        left, right = 18, min(width - 18, 490)
+        bottom = height - 52
+        points = np.column_stack((np.linspace(left, right, len(wave)), bottom - 22 * np.clip(wave, -1.5, 1.5)))
+        cv2.polylines(display, [np.rint(points).astype(np.int32)], False, color, 1, cv2.LINE_AA)
+        draw_text(display, "Pulse signal (relative)", (18, bottom - 40), scale=0.40)
 
 
 def main():
     cap = cv2.VideoCapture(PIPELINE, cv2.CAP_GSTREAMER)
     try:
         if not cap.isOpened():
-            raise RuntimeError("CSI 카메라를 열 수 없습니다. 기존 카메라 테스트를 먼저 종료하세요.")
-        tracker = FaceTracker()
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        meter = PulseMeter()
-        bpm, status, fps = None, "MEASURING 0%", 0.0
-        last_frame = time.monotonic()
+            raise RuntimeError("CSI 카메라를 열 수 없습니다. 다른 카메라 프로그램을 먼저 종료하세요.")
+        tracker, meter = FaceTracker(), PulseMeter()
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        subject_id, fps, last_frame = 0, 0.0, time.monotonic()
         while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
+            ok, frame = cap.read()
+            if not ok:
+                raise RuntimeError("카메라 프레임 수신이 중단되었습니다.")
             now = time.monotonic()
-            frame = cv2.flip(frame, 0)  # 실행하면 바로 위아래 반전
-            interval = max(now - last_frame, 1e-6)
-            fps = 1 / interval if fps == 0 else 0.9 * fps + 0.1 / interval
+            frame = cv2.flip(frame, FLIP_CODE)
+            dt = max(now - last_frame, 1e-6)
+            fps = 1 / dt if fps == 0 else 0.90 * fps + 0.10 / dt
             last_frame = now
             box, state = tracker.find(frame, now)
-            mask = None
+            if tracker.subject_id != subject_id:
+                meter.reset()
+                subject_id = tracker.subject_id
+            mask, bpm = None, None
             if box is not None and state == "READY":
-                crop, mask, enough = skin_mask(frame, box, kernel)
-                if enough:
-                    b, g, r, _ = cv2.mean(crop, mask=mask)
-                    meter.add((r, g, b), now)
-                    bpm, status = meter.estimate(now)
+                rgb, mask, state = skin_samples(frame, box, kernel)
+                if state == "READY":
+                    x, y, w, h = box
+                    position = ((x + w / 2) / frame.shape[1], (y + h / 2) / frame.shape[0], w / frame.shape[1])
+                    if meter.add(rgb, now, position):
+                        bpm = meter.estimate(now)
+                    else:
+                        meter.pause(now, "CHECK SKIN SIGNAL")
                 else:
-                    if meter.samples and now - meter.samples[-1][0] > 0.30:
-                        meter.reset()
-                    bpm, status = None, "LOW SKIN SIGNAL"
+                    meter.pause(now, state)
             else:
-                if state == "KEEP STILL" or (meter.samples and now - meter.samples[-1][0] > 0.30):
-                    meter.reset()
-                bpm, status = None, state
-            display = frame.copy()  # 화면에 그리는 내용이 원본 측정 픽셀에 섞이지 않게 합니다.
+                meter.pause(now, state, reset=state == "KEEP STILL")
+            # 표시용 도형과 글씨는 원본 신호에 섞이지 않습니다.
+            display = frame.copy()
             if box is not None:
                 x, y, w, h = box
-                cv2.rectangle(display, (x, y), (x + w, y + h), (50, 255, 50), 2)
+                color = (60, 220, 100) if state == "READY" else (80, 215, 255)
+                cv2.rectangle(display, (x, y), (x + w, y + h), color, 2)
                 if mask is not None:
-                    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                    cv2.drawContours(display[y:y + h, x:x + w], contours, -1, (255, 220, 0), 1)
-            draw_text(display, "BPM: " + ("--" if bpm is None else "~" + str(round(bpm))), 40, (0, 0, 255), 1.0)
-            draw_text(display, status, 75, (60, 240, 255))
-            draw_text(display, "FPS: %.1f | Q / ESC: Quit" % fps, 105, scale=0.55)
+                    contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2]
+                    cv2.drawContours(display[y:y + h, x:x + w], contours, -1, (255, 210, 60), 1)
+            draw_panel(display, meter, bpm, meter.status, fps)
             cv2.imshow("Heart Rate Monitor", display)
-            if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
                 break
+            if key == ord("r"):
+                meter.reset()
     finally:
         cap.release()
         cv2.destroyAllWindows()
